@@ -14,8 +14,23 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
-module.exports = multer({
+const upload = multer({
   storage,
   fileFilter,
-  limits: { fileSize: 10485760 } // 10MB
+  limits: { fileSize: 26214400 } // 25MB
 });
+
+upload.handleUpload = (multerMiddleware) => (req, res, next) => {
+  multerMiddleware(req, res, (err) => {
+    if (!err) return next();
+    if (err instanceof multer.MulterError) {
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ message: 'Uploaded file exceeds the 25MB maximum size limit.' });
+      }
+      return res.status(400).json({ message: err.message || 'Invalid file upload request.' });
+    }
+    return res.status(err.status || 400).json({ message: err.message || 'Unsupported file type.' });
+  });
+};
+
+module.exports = upload;

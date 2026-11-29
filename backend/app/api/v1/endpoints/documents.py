@@ -1,20 +1,72 @@
-"""API endpoints for Document management and versioning."""
+"""API endpoints for Document management, multimodal upload, and versioning."""
 
 import uuid
-from typing import List
-from fastapi import APIRouter, Depends, status
+from typing import Dict, List, Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, UploadFile, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.deps import get_db, get_current_user
-from app.models.entities import User
+from app.api.deps import get_current_user, get_db, get_request_ai_keys
+from app.ingestion.pipeline import create_document_with_upload, process_document_version
+from app.models.entities import User, VisualAsset
 from app.schemas.domain import (
     DocumentCreate,
     DocumentRead,
     DocumentStatusRead,
+    VisualAssetRead,
 )
 from app.services.persistence import DocumentPersistenceService
+from app.storage.local import storage_adapter
 
 router = APIRouter(prefix="/documents", tags=["Documents"])
+
+
+@router.post("/{subject_id}/upload", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
+async def upload_subject_document(
+    subject_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(...),
+    display_name: Optional[str] = Form(None),
+    async_mode: Optional[bool] = Query(None),
+    user: User = Depends(get_current_user),
+    ai_keys: Dict[str, Optional[str]] = Depends(get_request_ai_keys),
+    session: AsyncSession = Depends(get_db),
+):
+    """Upload a subject document, extract text/OCR/visual assets, and index evidence."""
+    file_bytes = await file.read()
+    doc, version = await create_document_with_upload(
+        session,
+        user_id=user.id,
+        filename=file.filename or "document.bin",
+        file_bytes=file_bytes,
+        document_scope="subject",
+        subject_id=subject_id,
+        display_name=display_name,
+    )
+    await session.commit()
+
+    run_bg = async_mode if async_mode is not None else (len(file_bytes) > 1_500_000)
+    if run_bg:
+        background_tasks.add_task(
+            process_document_version,
+            version.id,
+            gemini_api_key=ai_keys.get("gemini_api_key"),
+            groq_api_key=ai_keys.get("groq_api_key"),
+        )
+    else:
+        await process_document_version(
+            version.id,
+            session=session,
+            gemini_api_key=ai_keys.get("gemini_api_key"),
+            groq_api_key=ai_keys.get("groq_api_key"),
+        )
+        await session.commit()
+
+    return await DocumentPersistenceService.get_document(
+        session=session,
+        user_id=user.id,
+        document_id=doc.id,
+    )
 
 
 @router.post("/{subject_id}", response_model=DocumentRead, status_code=status.HTTP_201_CREATED)
@@ -101,7 +153,9 @@ async def get_document_status(
 async def retry_document_processing(
     subject_id: uuid.UUID,
     document_id: uuid.UUID,
+    background_tasks: BackgroundTasks,
     user: User = Depends(get_current_user),
+    ai_keys: Dict[str, Optional[str]] = Depends(get_request_ai_keys),
     session: AsyncSession = Depends(get_db),
 ):
     """Safely reset and retry failed document processing."""
@@ -113,12 +167,71 @@ async def retry_document_processing(
         error=None,
     )
     await session.commit()
+
+    active_ver = next(
+        (v for v in doc.versions if v.version_number == doc.active_version_number),
+        doc.versions[0] if doc.versions else None,
+    )
+    if active_ver and storage_adapter.exists(active_ver.storage_key):
+        background_tasks.add_task(
+            process_document_version,
+            active_ver.id,
+            gemini_api_key=ai_keys.get("gemini_api_key"),
+            groq_api_key=ai_keys.get("groq_api_key"),
+        )
+
     return DocumentStatusRead(
         id=doc.id,
         processing_status=doc.processing_status,
         processing_error=doc.processing_error,
         updated_at=doc.updated_at,
     )
+
+
+@router.get("/{subject_id}/{document_id}/assets", response_model=List[VisualAssetRead])
+async def list_document_visual_assets(
+    subject_id: uuid.UUID,
+    document_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """List extracted visual assets for the active version of a subject document."""
+    doc = await DocumentPersistenceService.get_document(
+        session=session,
+        user_id=user.id,
+        document_id=document_id,
+    )
+    active_ver = next(
+        (v for v in doc.versions if v.version_number == doc.active_version_number),
+        doc.versions[0] if doc.versions else None,
+    )
+    if not active_ver:
+        return []
+    stmt = (
+        select(VisualAsset)
+        .where(VisualAsset.document_version_id == active_ver.id)
+        .order_by(VisualAsset.page_number.asc().nulls_last(), VisualAsset.created_at.asc())
+    )
+    assets = list((await session.execute(stmt)).scalars().all())
+    return [
+        VisualAssetRead(
+            id=a.id,
+            document_id=a.document_id,
+            document_version_id=a.document_version_id,
+            document_filename=doc.original_filename,
+            asset_type=a.asset_type,
+            page_number=a.page_number,
+            slide_number=a.slide_number,
+            width=a.width,
+            height=a.height,
+            bounding_box=a.bounding_box,
+            caption=a.caption,
+            ocr_text=a.ocr_text,
+            mime_type=a.mime_type,
+            url=f"/api/v1/assets/{a.id}",
+        )
+        for a in assets
+    ]
 
 
 @router.delete("/{subject_id}/{document_id}", status_code=status.HTTP_204_NO_CONTENT)

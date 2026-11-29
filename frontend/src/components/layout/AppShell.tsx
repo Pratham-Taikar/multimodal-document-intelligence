@@ -94,6 +94,35 @@ export const AppShell: React.FC = () => {
           >
             v0.1.0-scaffolding
           </span>
+          <nav style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginLeft: '0.75rem' }}>
+            <Link
+              to="/"
+              style={{
+                color: '#cbd5e1',
+                textDecoration: 'none',
+                fontSize: '0.8rem',
+                padding: '0.3rem 0.6rem',
+                borderRadius: '5px',
+                backgroundColor: '#1e293b',
+              }}
+            >
+              Dashboard
+            </Link>
+            <Link
+              to="/research"
+              style={{
+                color: '#c4b5fd',
+                textDecoration: 'none',
+                fontSize: '0.8rem',
+                padding: '0.3rem 0.6rem',
+                borderRadius: '5px',
+                backgroundColor: '#1e1b4b',
+                border: '1px solid #4338ca',
+              }}
+            >
+              Research Studio
+            </Link>
+          </nav>
         </div>
 
         {/* Connectivity Status Indicators */}

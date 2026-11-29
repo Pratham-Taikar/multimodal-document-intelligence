@@ -1,6 +1,13 @@
 const isAuthenticated = (req, res, next) => {
   if (req.session && req.session.userId) return next();
-  res.redirect('/login');
+  const wantsJson =
+    (req.originalUrl && req.originalUrl.startsWith('/api/')) ||
+    req.xhr ||
+    (req.headers.accept && req.headers.accept.includes('application/json'));
+  if (wantsJson) {
+    return res.status(401).json({ message: 'Authentication required. Please log in again.' });
+  }
+  return res.redirect('/login');
 };
 
 const isGuest = (req, res, next) => {

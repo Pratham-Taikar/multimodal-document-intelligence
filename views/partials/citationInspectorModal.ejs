@@ -1,0 +1,115 @@
+<!-- Evidence-First Citation & Visual Coordinate Inspector Modal -->
+<div id="citationInspectorModal" class="hidden fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-200">
+    <div class="max-w-4xl w-full bg-[#0b0f19] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+        <!-- Modal Header -->
+        <div class="px-6 py-4 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between gap-3">
+            <div class="flex items-center gap-3 min-w-0">
+                <div class="w-9 h-9 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-400 flex items-center justify-center text-sm flex-shrink-0">
+                    <i class="fa-solid fa-crosshairs"></i>
+                </div>
+                <div class="min-w-0">
+                    <div class="flex items-center gap-2 flex-wrap">
+                        <h3 class="text-sm font-bold text-white font-mono truncate max-w-md" id="inspector-doc-title">Document Evidence</h3>
+                        <span class="text-[10px] bg-indigo-500/20 text-indigo-300 font-mono px-2 py-0.5 rounded-full border border-indigo-500/30 font-semibold" id="inspector-chunk-badge">EV-1</span>
+                        <span class="text-[10px] bg-slate-800 text-slate-300 font-mono px-2 py-0.5 rounded-full border border-slate-700 font-semibold" id="inspector-origin-badge">native</span>
+                    </div>
+                    <p class="text-xs text-slate-400">Evidence-Grounded Provenance Inspector & Visual Source Preview</p>
+                </div>
+            </div>
+
+            <div class="flex items-center gap-2 flex-shrink-0">
+                <span class="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20 text-emerald-400 text-xs font-mono font-semibold" id="inspector-match-badge">
+                    <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                    Verified Evidence
+                </span>
+                <button onclick="AskMyNotesVisuals.closeInspector()" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-colors">
+                    <i class="fa-solid fa-xmark text-sm"></i>
+                </button>
+            </div>
+        </div>
+
+        <!-- Modal Body -->
+        <div class="p-6 overflow-y-auto space-y-5">
+            <!-- Provenance Metrics Strip -->
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div class="bg-slate-900/80 border border-slate-800/80 rounded-xl p-3 text-center">
+                    <div class="text-[10px] uppercase font-mono text-slate-500 font-bold">Source Locator</div>
+                    <div class="text-sm font-bold text-white font-mono mt-0.5" id="inspector-page-num">Not available</div>
+                </div>
+                <div class="bg-slate-900/80 border border-slate-800/80 rounded-xl p-3 text-center">
+                    <div class="text-[10px] uppercase font-mono text-slate-500 font-bold">Bounding Box</div>
+                    <div class="text-xs font-bold text-indigo-400 font-mono mt-0.5 truncate" id="inspector-coords">Not available</div>
+                </div>
+                <div class="bg-slate-900/80 border border-slate-800/80 rounded-xl p-3 text-center">
+                    <div class="text-[10px] uppercase font-mono text-slate-500 font-bold">Element / Origin</div>
+                    <div class="text-xs font-bold text-emerald-400 font-mono mt-0.5" id="inspector-rank">Not available</div>
+                </div>
+                <div class="bg-slate-900/80 border border-slate-800/80 rounded-xl p-3 text-center">
+                    <div class="text-[10px] uppercase font-mono text-slate-500 font-bold">Source Rank</div>
+                    <div class="text-xs font-bold text-purple-400 font-mono mt-0.5" id="inspector-score">Not available</div>
+                </div>
+            </div>
+
+            <!-- Visual Source Viewport (Rendered Original Page / Extracted Figure + Real Bounding Box Overlay) -->
+            <div id="inspector-visual-section" class="hidden">
+                <div class="flex items-center justify-between text-xs text-slate-400 mb-2">
+                    <span class="font-bold uppercase tracking-wider text-[11px] font-mono text-indigo-400 flex items-center gap-1.5">
+                        <i class="fa-regular fa-image"></i>
+                        <span>Original Document Visual</span>
+                    </span>
+                    <a id="inspector-open-original-link" href="#" target="_blank" rel="noopener" class="hidden text-[11px] text-indigo-400 hover:text-indigo-300 font-semibold items-center gap-1">
+                        <i class="fa-solid fa-arrow-up-right-from-square text-[10px]"></i>
+                        <span>Open Original File</span>
+                    </a>
+                </div>
+                <div class="bg-[#080c14] border border-slate-800 rounded-xl p-4 flex justify-center overflow-auto max-h-[380px]">
+                    <div class="relative inline-block max-w-full" id="inspector-visual-frame">
+                        <img id="inspector-visual-img" src="" alt="Document visual evidence" class="max-w-full max-h-[340px] rounded-lg border border-slate-700/80 object-contain block" />
+                        <div id="inspector-bbox-overlay" class="hidden absolute border-2 border-amber-400 bg-amber-400/15 rounded pointer-events-none shadow-lg shadow-amber-500/20"></div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="inspector-no-visual-note" class="hidden bg-slate-900/50 border border-slate-800 rounded-xl px-4 py-3 text-xs text-slate-400 flex items-center justify-between gap-2">
+                <span><i class="fa-regular fa-file-lines text-slate-500 mr-1.5"></i> Text-extracted evidence item (no separate visual asset attached).</span>
+                <a id="inspector-no-visual-download" href="#" target="_blank" rel="noopener" class="hidden text-indigo-400 hover:text-indigo-300 font-semibold whitespace-nowrap">
+                    Open Original File
+                </a>
+            </div>
+
+            <!-- Verified Source Excerpt -->
+            <div class="bg-slate-900/80 border border-slate-800 rounded-xl p-4">
+                <div class="flex items-center justify-between mb-2">
+                    <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400 font-mono">
+                        Stored Evidence Excerpt
+                    </span>
+                    <button onclick="AskMyNotesVisuals.copyExcerpt()" class="text-xs text-indigo-400 hover:text-indigo-300 font-semibold flex items-center gap-1 transition-colors">
+                        <i class="fa-regular fa-copy text-[11px]"></i>
+                        <span>Copy Excerpt</span>
+                    </button>
+                </div>
+                <blockquote class="text-xs sm:text-sm text-slate-200 leading-relaxed border-l-2 border-indigo-500 pl-3 py-1 whitespace-pre-wrap font-sans" id="inspector-quote-text">
+                    Loading excerpt...
+                </blockquote>
+            </div>
+        </div>
+
+        <!-- Modal Footer -->
+        <div class="px-6 py-3.5 bg-slate-900/90 border-t border-slate-800 flex items-center justify-between">
+            <span class="text-xs text-slate-500 font-mono">
+                <i class="fa-solid fa-shield-halved text-emerald-400 mr-1"></i>
+                Strict Evidence Provenance
+            </span>
+            <div class="flex items-center gap-2">
+                <button onclick="AskMyNotesVisuals.copyReference()" class="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-semibold transition-colors flex items-center gap-1.5">
+                    <i class="fa-regular fa-clipboard"></i>
+                    <span>Copy Reference</span>
+                </button>
+                <button onclick="AskMyNotesVisuals.closeInspector()" class="px-4 py-1.5 rounded-lg bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 text-white text-xs font-semibold transition-all shadow-md shadow-indigo-500/20">
+                    Close
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+

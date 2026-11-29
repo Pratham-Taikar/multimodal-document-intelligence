@@ -56,44 +56,33 @@ If you are offline or prefer local execution on a consumer laptop without a dedi
 
 ## 🛠️ Quick Setup & Running Locally
 
+> [!TIP]
+> **Complete End-to-End Setup Guide**: For full architectural details, PostgreSQL migrations (Port 5433), FastAPI backend startup (Port 8000), troubleshooting commands, and production notes, see [**docs/LOCAL_SETUP_AND_RUN.md**](docs/LOCAL_SETUP_AND_RUN.md).
+
 ### 1. Prerequisites
 - [Node.js](https://nodejs.org/) (v18+)
-- [MongoDB](https://www.mongodb.com/) (Local or Atlas)
+- [Python](https://www.python.org/) (v3.11+ for FastAPI backend)
+- [PostgreSQL](https://www.postgresql.org/) (Port 5433 with pgvector)
+- [MongoDB](https://www.mongodb.com/) (Local on Port 27017 or Atlas)
 - Optional free keys: [Groq](https://console.groq.com/keys) or [Gemini](https://aistudio.google.com/app/apikey)
 - Optional: [Ollama](https://ollama.com/) for 100% offline fallback
 
-### 2. Install Dependencies
+### 2. Full-Stack Startup Order
+
+| Step | Component | Port | Command |
+| :--- | :--- | :--- | :--- |
+| **1. Database** | PostgreSQL | `5433` | `postgres -D .postgres_data -p 5433` |
+| **2. Database** | MongoDB | `27017` | `net start MongoDB` or `mongod --port 27017` |
+| **3. Backend** | FastAPI Microservice | `8000` | `cd backend; uvicorn app.main:app --port 8000 --reload` |
+| **4. Web App** | Express (Canonical UI) | `3000` | `npm start` |
+
+### 3. Verify Test Suites
 ```bash
-npm install
-```
-
-### 3. Environment Configuration
-Copy `.env.example` to `.env`:
-```bash
-cp .env.example .env
-```
-
-Configure `.env`:
-```env
-PORT=3000
-MONGODB_URI=mongodb://localhost:27017/askmynotes
-SESSION_SECRET=your_secure_session_secret
-
-# AI Cascade Configuration
-AI_PROVIDER_ORDER=gemini,groq,openrouter,ollama
-GEMINI_API_KEY=your_gemini_key_1,your_gemini_key_2
-GROQ_API_KEY=your_groq_api_key
-OLLAMA_MODEL=llama3.2:1b
-```
-
-### 4. Run Test Suite
-```bash
+# Node.js Express & Integration Suite (55 tests)
 npm test
-```
-*All 44 automated unit tests for AI cascading, MCQ recovery, summaries, flashcards, research papers, and gamification pass.*
 
-### 5. Start the Server
-```bash
-npm start
+# Python FastAPI & RAG Suite (43 tests)
+cd backend && .venv/bin/pytest -v
 ```
-Open **`http://localhost:3000`** in your browser.
+
+Open **`http://localhost:3000`** in your browser to access AskMyNotes Studio. For the Global Research Studio, visit **`http://localhost:3000/research`**.

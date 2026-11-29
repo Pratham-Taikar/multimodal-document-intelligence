@@ -3,6 +3,7 @@ from app.models.entities import (
     Subject,
     Document,
     DocumentVersion,
+    VisualAsset,
     DocumentEvidence,
     LearningResource,
     ResourceSourceAssociation,
@@ -16,6 +17,7 @@ from app.models.entities import (
     ShortAnswerQuestion,
     ShortAnswerAttempt,
     ShortAnswerResponse,
+    ResearchAnalysis,
     StudyActivity,
     utc_now,
 )
@@ -25,6 +27,7 @@ __all__ = [
     "Subject",
     "Document",
     "DocumentVersion",
+    "VisualAsset",
     "DocumentEvidence",
     "LearningResource",
     "ResourceSourceAssociation",
@@ -38,6 +41,7 @@ __all__ = [
     "ShortAnswerQuestion",
     "ShortAnswerAttempt",
     "ShortAnswerResponse",
+    "ResearchAnalysis",
     "StudyActivity",
     "utc_now",
 ]

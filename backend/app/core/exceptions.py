@@ -3,6 +3,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import InterfaceError, OperationalError
 
 from app.core.logging import logger
 
@@ -78,8 +79,40 @@ def register_exception_handlers(app: FastAPI) -> None:
             },
         )
 
+    @app.exception_handler(OperationalError)
+    @app.exception_handler(InterfaceError)
+    @app.exception_handler(ConnectionRefusedError)
+    async def db_connection_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.error(f"Database connectivity error on {request.url.path}: {type(exc).__name__}")
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={
+                "error": {
+                    "code": "SERVICE_UNAVAILABLE",
+                    "message": "Database service is temporarily unavailable. Please ensure PostgreSQL is running and try again.",
+                    "details": {},
+                    "path": request.url.path,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
+            },
+        )
+
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        if isinstance(exc, (OSError, TimeoutError)):
+            logger.error(f"Connectivity exception on {request.url.path}: {type(exc).__name__}")
+            return JSONResponse(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                content={
+                    "error": {
+                        "code": "SERVICE_UNAVAILABLE",
+                        "message": "Backend dependency is temporarily unreachable. Please try again shortly.",
+                        "details": {},
+                        "path": request.url.path,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                },
+            )
         logger.error(f"Unhandled exception on {request.url.path}: {str(exc)}", exc_info=True)
         return JSONResponse(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

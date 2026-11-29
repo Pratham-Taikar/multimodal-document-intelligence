@@ -82,15 +82,22 @@ class DocumentVersionRead(SchemaBase):
     storage_key: str
     file_size_bytes: int
     content_hash: Optional[str] = None
+    processing_status: str = "uploaded"
+    processing_error: Optional[str] = None
+    page_count: Optional[int] = None
+    extraction_metadata: Optional[Dict[str, Any]] = None
     created_at: datetime
 
 
 class DocumentRead(DocumentBase):
     id: uuid.UUID
     user_id: uuid.UUID
-    subject_id: uuid.UUID
+    subject_id: Optional[uuid.UUID] = None
+    document_scope: str = "subject"
+    active_version_number: int = 1
     processing_status: str
     processing_error: Optional[str] = None
+    last_analyzed_at: Optional[datetime] = None
     created_at: datetime
     updated_at: datetime
     deleted_at: Optional[datetime] = None
@@ -128,7 +135,7 @@ class SourceAssociationRead(SchemaBase):
 class LearningResourceRead(SchemaBase):
     id: uuid.UUID
     user_id: uuid.UUID
-    subject_id: uuid.UUID
+    subject_id: Optional[uuid.UUID] = None
     resource_type: str
     title: str
     generation_status: str
@@ -345,7 +352,7 @@ class ShortAnswerSubmitInput(SchemaBase):
 # --- Study Activity ---
 
 class StudyActivityCreate(SchemaBase):
-    subject_id: uuid.UUID
+    subject_id: Optional[uuid.UUID] = None
     resource_id: Optional[uuid.UUID] = None
     document_id: Optional[uuid.UUID] = None
     activity_type: str
@@ -355,9 +362,125 @@ class StudyActivityCreate(SchemaBase):
 class StudyActivityRead(SchemaBase):
     id: uuid.UUID
     user_id: uuid.UUID
-    subject_id: uuid.UUID
+    subject_id: Optional[uuid.UUID] = None
     resource_id: Optional[uuid.UUID] = None
     document_id: Optional[uuid.UUID] = None
     activity_type: str
     occurred_at: datetime
     metadata_: Optional[Dict[str, Any]] = Field(default=None, alias="metadata")
+
+
+# --- Visual Assets, Evidence Citations & Grounded RAG ---
+
+class VisualAssetRead(SchemaBase):
+    id: uuid.UUID
+    document_id: uuid.UUID
+    document_version_id: uuid.UUID
+    document_filename: Optional[str] = None
+    asset_type: str
+    page_number: Optional[int] = None
+    slide_number: Optional[int] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    bounding_box: Optional[Dict[str, Any]] = None
+    caption: Optional[str] = None
+    ocr_text: Optional[str] = None
+    mime_type: str
+    url: str
+
+
+class ValidatedCitationRead(SchemaBase):
+    evidence_id: uuid.UUID
+    document_id: uuid.UUID
+    document_version_id: uuid.UUID
+    filename: str
+    page_number: Optional[int] = None
+    slide_number: Optional[int] = None
+    element_id: Optional[str] = None
+    element_type: str
+    source_origin: str
+    bounding_box: Optional[Dict[str, Any]] = None
+    excerpt: str
+    score: float
+    visual_asset_id: Optional[uuid.UUID] = None
+    visual_asset_url: Optional[str] = None
+    citation_tag: str
+    validation_status: str = "verified"
+
+
+class RAGQueryRequest(SchemaBase):
+    query: str
+    subject_id: Optional[uuid.UUID] = None
+    document_id: Optional[uuid.UUID] = None
+    document_version_id: Optional[uuid.UUID] = None
+    conversation: List[Dict[str, str]] = []
+
+
+class RAGQueryResponse(SchemaBase):
+    answer: str
+    confidence: str
+    insufficient_evidence: bool
+    citations: List[ValidatedCitationRead] = []
+    visual_assets: List[VisualAssetRead] = []
+    rejected_citations: List[str] = []
+    provider: Optional[str] = None
+    model: Optional[str] = None
+    is_visual_query: bool = False
+    explainable_citation: Optional[Dict[str, Any]] = None
+
+
+# --- Global Research Studio ---
+
+class ResearchAnalysisRequest(SchemaBase):
+    analysis_mode: str = "breakdown"
+    force_regenerate: bool = False
+    document_version_id: Optional[uuid.UUID] = None
+
+
+class ResearchAnalysisRead(SchemaBase):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    document_id: uuid.UUID
+    document_version_id: uuid.UUID
+    resource_id: uuid.UUID
+    analysis_mode: str
+    revision_number: int
+    status: str
+    content: Optional[str] = None
+    model_provider: Optional[str] = None
+    model_name: Optional[str] = None
+    error_message: Optional[str] = None
+    created_at: datetime
+    completed_at: Optional[datetime] = None
+    was_cached: bool = False
+    citations: List[ValidatedCitationRead] = []
+    visual_assets: List[VisualAssetRead] = []
+
+
+class ResearchPaperSummaryRead(SchemaBase):
+    document: DocumentRead
+    version_count: int = 1
+    analysis_count: int = 0
+
+
+class ResearchPaperDetailRead(SchemaBase):
+    document: DocumentRead
+    evidence_count: int = 0
+    visual_assets: List[VisualAssetRead] = []
+    analyses: List[ResearchAnalysisRead] = []
+
+
+# --- Auth / Identity Bridge ---
+
+class UserSubjectSyncRequest(SchemaBase):
+    mongo_user_id: str
+    email: Optional[str] = None
+    name: Optional[str] = None
+    mongo_subject_id: Optional[str] = None
+    subject_name: Optional[str] = None
+
+
+class UserSubjectSyncResponse(SchemaBase):
+    user_id: uuid.UUID
+    subject_id: Optional[uuid.UUID] = None
+

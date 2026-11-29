@@ -9,6 +9,7 @@ from sqlalchemy import (
     Text,
     BigInteger,
     Integer,
+    Float,
     Numeric,
     Boolean,
     DateTime,
@@ -17,7 +18,7 @@ from sqlalchemy import (
     CheckConstraint,
     Index,
 )
-from sqlalchemy.dialects.postgresql import UUID, JSONB
+from sqlalchemy.dialects.postgresql import UUID, JSONB, TSVECTOR, ARRAY
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.base import Base
@@ -95,7 +96,7 @@ class Subject(Base):
 
 
 class Document(Base):
-    """Document uploaded inside a user's subject."""
+    """Document uploaded inside a user's subject or global Research Studio."""
     __tablename__ = "documents"
 
     id: Mapped[uuid.UUID] = mapped_column(
@@ -104,20 +105,25 @@ class Document(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    subject_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False, index=True
+    subject_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    document_scope: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="subject"
+    )  # subject, research
     original_filename: Mapped[str] = mapped_column(String(512), nullable=False)
     display_name: Mapped[str] = mapped_column(String(512), nullable=False)
-    file_type: Mapped[str] = mapped_column(String(32), nullable=False)  # pdf, docx, pptx, txt
+    file_type: Mapped[str] = mapped_column(String(32), nullable=False)  # pdf, docx, pptx, txt, png, jpg, webp
     mime_type: Mapped[str] = mapped_column(String(128), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
     storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    active_version_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     processing_status: Mapped[str] = mapped_column(
         String(32), nullable=False, default="uploaded"
     )  # uploaded, queued, processing, completed, failed
     processing_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    last_analyzed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False
@@ -126,9 +132,17 @@ class Document(Base):
 
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="documents")
-    subject: Mapped["Subject"] = relationship("Subject", back_populates="documents")
+    subject: Mapped[Optional["Subject"]] = relationship("Subject", back_populates="documents")
     versions: Mapped[List["DocumentVersion"]] = relationship(
-        "DocumentVersion", back_populates="document", cascade="all, delete-orphan"
+        "DocumentVersion", back_populates="document", cascade="all, delete-orphan",
+        order_by="DocumentVersion.version_number.desc()"
+    )
+    visual_assets: Mapped[List["VisualAsset"]] = relationship(
+        "VisualAsset", back_populates="document", cascade="all, delete-orphan"
+    )
+    research_analyses: Mapped[List["ResearchAnalysis"]] = relationship(
+        "ResearchAnalysis", back_populates="document", cascade="all, delete-orphan",
+        order_by="ResearchAnalysis.created_at.desc()"
     )
 
     __table_args__ = (
@@ -136,7 +150,12 @@ class Document(Base):
             "processing_status IN ('uploaded', 'queued', 'processing', 'completed', 'failed')",
             name="ck_document_processing_status",
         ),
+        CheckConstraint(
+            "document_scope IN ('subject', 'research')",
+            name="ck_document_scope",
+        ),
         Index("ix_documents_user_subject_status", "user_id", "subject_id", "processing_status"),
+        Index("ix_documents_user_scope", "user_id", "document_scope", "created_at"),
     )
 
 
@@ -154,6 +173,10 @@ class DocumentVersion(Base):
     storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
     file_size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    processing_status: Mapped[str] = mapped_column(String(32), nullable=False, default="uploaded")
+    processing_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    page_count: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    extraction_metadata: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     # Relationships
@@ -161,9 +184,57 @@ class DocumentVersion(Base):
     evidence_items: Mapped[List["DocumentEvidence"]] = relationship(
         "DocumentEvidence", back_populates="version", cascade="all, delete-orphan"
     )
+    visual_assets: Mapped[List["VisualAsset"]] = relationship(
+        "VisualAsset", back_populates="version", cascade="all, delete-orphan"
+    )
 
     __table_args__ = (
         UniqueConstraint("document_id", "version_number", name="uq_document_version_number"),
+    )
+
+
+class VisualAsset(Base):
+    """Stored visual asset (rendered page, embedded diagram, figure, chart, or uploaded image)."""
+    __tablename__ = "visual_assets"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    slide_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    asset_type: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="page_render"
+    )  # page_render, embedded_image, figure, diagram, chart, table_crop, uploaded_image
+    storage_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    mime_type: Mapped[str] = mapped_column(String(128), nullable=False, default="image/png")
+    width: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    content_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    bounding_box: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    caption: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    ocr_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    asset_metadata: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+
+    # Relationships
+    document: Mapped["Document"] = relationship("Document", back_populates="visual_assets")
+    version: Mapped["DocumentVersion"] = relationship("DocumentVersion", back_populates="visual_assets")
+
+    __table_args__ = (
+        CheckConstraint(
+            "asset_type IN ('page_render', 'embedded_image', 'figure', 'diagram', 'chart', 'table_crop', 'uploaded_image')",
+            name="ck_visual_asset_type",
+        ),
+        Index("ix_visual_assets_version_page", "document_version_id", "page_number"),
     )
 
 
@@ -177,20 +248,34 @@ class DocumentEvidence(Base):
     document_version_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    visual_asset_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("visual_assets.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    chunk_index: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     page_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     slide_number: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     element_id: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     element_type: Mapped[str] = mapped_column(String(64), nullable=False, default="text_block")
+    source_origin: Mapped[str] = mapped_column(String(32), nullable=False, default="native")
+    confidence_score: Mapped[Optional[float]] = mapped_column(Numeric(5, 4), nullable=True)
     content: Mapped[str] = mapped_column(Text, nullable=False)
     bounding_box: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
     parser_metadata: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    search_tsv: Mapped[Optional[Any]] = mapped_column(TSVECTOR, nullable=True)
+    embedding_vector: Mapped[Optional[List[float]]] = mapped_column(ARRAY(Float), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
 
     # Relationships
     version: Mapped["DocumentVersion"] = relationship("DocumentVersion", back_populates="evidence_items")
+    visual_asset: Mapped[Optional["VisualAsset"]] = relationship("VisualAsset")
 
     __table_args__ = (
+        CheckConstraint(
+            "source_origin IN ('native', 'ocr', 'vision', 'hybrid')",
+            name="ck_evidence_source_origin",
+        ),
         Index("ix_evidence_version_page", "document_version_id", "page_number"),
+        Index("ix_evidence_search_tsv", "search_tsv", postgresql_using="gin"),
     )
 
 
@@ -204,8 +289,8 @@ class LearningResource(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    subject_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False, index=True
+    subject_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="CASCADE"), nullable=True, index=True
     )
     resource_type: Mapped[str] = mapped_column(String(32), nullable=False)
     title: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -221,7 +306,7 @@ class LearningResource(Base):
 
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="learning_resources")
-    subject: Mapped["Subject"] = relationship("Subject", back_populates="learning_resources")
+    subject: Mapped[Optional["Subject"]] = relationship("Subject", back_populates="learning_resources")
     source_associations: Mapped[List["ResourceSourceAssociation"]] = relationship(
         "ResourceSourceAssociation", back_populates="resource", cascade="all, delete-orphan"
     )
@@ -231,7 +316,7 @@ class LearningResource(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "resource_type IN ('mcq_set', 'assessment', 'short_answer_set', 'flashcard_set', 'summary')",
+            "resource_type IN ('mcq_set', 'assessment', 'short_answer_set', 'flashcard_set', 'summary', 'research_analysis')",
             name="ck_resource_type",
         ),
         Index("ix_resources_user_subject_type", "user_id", "subject_id", "resource_type"),
@@ -586,6 +671,54 @@ class ShortAnswerResponse(Base):
     )
 
 
+class ResearchAnalysis(Base):
+    """Persisted research paper analysis tied to an exact document version."""
+    __tablename__ = "research_analyses"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    document_version_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    resource_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("learning_resources.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    analysis_mode: Mapped[str] = mapped_column(String(32), nullable=False)  # breakdown, methodology, critique, citations
+    revision_number: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    status: Mapped[str] = mapped_column(String(32), nullable=False, default="pending")  # pending, processing, completed, failed
+    content: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    model_provider: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    model_name: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    generation_parameters: Mapped[Optional[Dict[str, Any]]] = mapped_column(JSONB, nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now, nullable=False)
+    completed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Relationships
+    document: Mapped["Document"] = relationship("Document", back_populates="research_analyses")
+    version: Mapped["DocumentVersion"] = relationship("DocumentVersion")
+    resource: Mapped["LearningResource"] = relationship("LearningResource")
+
+    __table_args__ = (
+        CheckConstraint(
+            "analysis_mode IN ('breakdown', 'methodology', 'critique', 'citations')",
+            name="ck_research_analysis_mode",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'completed', 'failed')",
+            name="ck_research_analysis_status",
+        ),
+        Index("ix_research_analyses_doc_mode", "document_id", "analysis_mode", "revision_number"),
+    )
+
+
 class StudyActivity(Base):
     """Lightweight event tracking for student study activity and resource views."""
     __tablename__ = "study_activities"
@@ -596,8 +729,8 @@ class StudyActivity(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    subject_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="CASCADE"), nullable=False, index=True
+    subject_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("subjects.id", ondelete="CASCADE"), nullable=True, index=True
     )
     resource_id: Mapped[Optional[uuid.UUID]] = mapped_column(
         UUID(as_uuid=True), ForeignKey("learning_resources.id", ondelete="SET NULL"), nullable=True, index=True
@@ -611,14 +744,15 @@ class StudyActivity(Base):
 
     # Relationships
     user: Mapped["User"] = relationship("User", back_populates="activities")
-    subject: Mapped["Subject"] = relationship("Subject", back_populates="activities")
+    subject: Mapped[Optional["Subject"]] = relationship("Subject", back_populates="activities")
     resource: Mapped[Optional["LearningResource"]] = relationship("LearningResource", back_populates="activities")
     document: Mapped[Optional["Document"]] = relationship("Document")
 
     __table_args__ = (
         CheckConstraint(
             "activity_type IN ('resource_generated', 'resource_viewed', 'assessment_started', "
-            "'assessment_submitted', 'short_answer_started', 'short_answer_submitted', 'document_opened')",
+            "'assessment_submitted', 'short_answer_started', 'short_answer_submitted', "
+            "'document_opened', 'document_uploaded', 'document_retried', 'research_analyzed')",
             name="ck_activity_type",
         ),
         Index("ix_activities_user_subject_time", "user_id", "subject_id", "occurred_at"),

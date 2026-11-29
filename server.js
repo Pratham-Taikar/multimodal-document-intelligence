@@ -17,7 +17,10 @@ const documentRoutes = require('./routes/documentRoutes');
 const questionRoutes = require('./routes/questionRoutes')
 const subjectRoutes = require('./routes/subjectRoutes');
 const chatRoutes = require('./routes/chatRoutes');
+const chatController = require('./controllers/chatController');
 const studyRoutes = require('./routes/studyRoutes');
+const researchRoutes = require('./routes/researchRoutes');
+const researchController = require('./controllers/researchController');
 
 // Middleware
 const {isAuthenticated, isGuest} = require("./middleware/auth")
@@ -196,12 +199,21 @@ app.use('/api/subjects', isAuthenticated, subjectRoutes);
 
 // Chat 
 app.use('/api/chat/message', isAuthenticated, chatRoutes);
+app.post('/api/chat/feedback', isAuthenticated, chatController.submitFeedback);
 
 //  Questions
 app.use('/api/questions', isAuthenticated, questionRoutes);
 
 // Study Modules (Summaries & Flashcards)
 app.use('/api/study', isAuthenticated, studyRoutes);
+
+// Global Research Studio (Subject-independent platform workspace)
+app.get('/research', isAuthenticated, researchController.renderResearchStudio);
+app.use('/api/research', isAuthenticated, researchRoutes);
+
+// Authenticated visual asset & document serving proxy
+app.get('/api/assets/:assetId', isAuthenticated, researchController.proxyVisualAsset);
+app.get('/api/documents/:documentId/download', isAuthenticated, researchController.proxyDocumentDownload);
 
 // 404 handler 
 app.use((req, res) => {

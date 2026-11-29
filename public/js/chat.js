@@ -11,6 +11,8 @@ const sendBtn = document.getElementById("sendBtn");
 let messages = JSON.parse(localStorage.getItem("AskMyNotes_chat_" + subjectId)) || [];
 let isProcessing = false;
 let speakingMessageIdx = null;
+let ttsGeneration = 0;
+const pendingFeedbackIdx = new Set();
 
 // Voice Recognition & Synthesis
 let isRecording = false;
@@ -82,38 +84,90 @@ function stopVoiceRecording() {
     }
 }
 
-function speakAnswer(text) {
-    if (!('speechSynthesis' in window) || !text) return;
+function prepareSpeechText(text) {
+    if (!text) return '';
+    return String(text)
+        .replace(/```mermaid[\s\S]*?```/gi, ' Diagram omitted from audio. ')
+        .replace(/```[\s\S]*?```/g, ' Code block omitted. ')
+        .replace(/\[EV-\d+\]/gi, '')
+        .replace(/https?:\/\/\S+/g, '')
+        .replace(/[#*_`~|>]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function updateAudioButtonsUI() {
+    document.querySelectorAll('[data-action="toggle-audio"]').forEach(btn => {
+        const idx = Number(btn.getAttribute('data-idx'));
+        const active = speakingMessageIdx === idx;
+        btn.title = active ? 'Stop Reading' : 'Read Aloud';
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.innerHTML = `<i class="fa-solid ${active ? 'fa-circle-stop text-rose-400' : 'fa-volume-high'}"></i>`;
+        btn.classList.toggle('bg-rose-500/15', active);
+        btn.classList.toggle('text-rose-300', active);
+    });
+}
+
+function speakAnswer(text, idx) {
+    if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
+        speakingMessageIdx = null;
+        updateAudioButtonsUI();
+        showToast("Text-to-speech is not supported in this browser.", "error");
+        return;
+    }
+    const cleanText = prepareSpeechText(text);
+    if (!cleanText) {
+        speakingMessageIdx = null;
+        updateAudioButtonsUI();
+        showToast("Nothing readable in this answer.", "info");
+        return;
+    }
+
     try {
+        const myGen = ++ttsGeneration;
         window.speechSynthesis.cancel();
-        const cleanText = text.replace(/[*#`_~]/g, '');
-        currentUtterance = new SpeechSynthesisUtterance(cleanText);
-        currentUtterance.rate = 1.05;
-        
-        currentUtterance.onend = () => {
+
+        const utter = new SpeechSynthesisUtterance(cleanText);
+        utter.rate = 1.05;
+        currentUtterance = utter;
+
+        utter.onend = () => {
+            if (myGen !== ttsGeneration) return;
             speakingMessageIdx = null;
-            renderMessages();
+            currentUtterance = null;
+            updateAudioButtonsUI();
         };
-        currentUtterance.onerror = () => {
+        utter.onerror = (evt) => {
+            if (myGen !== ttsGeneration) return;
+            if (evt && (evt.error === 'interrupted' || evt.error === 'canceled')) return;
             speakingMessageIdx = null;
-            renderMessages();
+            currentUtterance = null;
+            updateAudioButtonsUI();
+            showToast("Unable to play audio for this answer.", "error");
         };
 
-        window.speechSynthesis.speak(currentUtterance);
+        speakingMessageIdx = idx;
+        updateAudioButtonsUI();
+        window.speechSynthesis.speak(utter);
     } catch (e) {
         console.warn("TTS failed:", e);
         speakingMessageIdx = null;
-        renderMessages();
+        currentUtterance = null;
+        updateAudioButtonsUI();
+        showToast("Unable to start text-to-speech.", "error");
     }
 }
 
-function stopSpeaking() {
+function stopSpeaking(silent = false) {
+    const wasSpeaking = speakingMessageIdx !== null;
+    ttsGeneration++;
     if ('speechSynthesis' in window) {
         window.speechSynthesis.cancel();
     }
-    if (speakingMessageIdx !== null) {
-        speakingMessageIdx = null;
-        renderMessages();
+    speakingMessageIdx = null;
+    currentUtterance = null;
+    updateAudioButtonsUI();
+    if (wasSpeaking && !silent) {
         showToast("Audio stopped", "info");
     }
 }
@@ -501,44 +555,41 @@ function renderMessages() {
 
         const isSpeaking = speakingMessageIdx === idx;
 
-        const citationsHtml = (msg.citations && msg.citations.length > 0) ? `
-            <div class="mt-4 pt-3 border-t border-slate-800">
-                <div class="flex items-center gap-1.5 mb-2">
-                    <i class="fa-solid fa-bookmark text-indigo-400 text-xs"></i>
-                    <span class="text-[11px] font-bold text-slate-400 uppercase tracking-wider font-mono">Citations & Provenance</span>
-                </div>
-                <div class="flex flex-wrap items-center gap-1.5">
-                    ${msg.citations.map(c => `
-                        <button onclick="openCitationInspector('${escapeJs(c.filename)}', ${c.chunkIndex || 1}, ${idx})" class="inline-flex items-center gap-1.5 text-[11px] font-medium px-2.5 py-1 rounded-lg bg-[#0b0f19] hover:bg-slate-800 text-slate-300 border border-slate-700/80 hover:border-indigo-500/50 transition-colors group cursor-pointer" title="Inspect source coordinates and excerpt">
-                            <i class="fa-regular fa-file-lines text-[10px] text-indigo-400 group-hover:text-indigo-300"></i>
-                            <span class="truncate max-w-[200px]">${escapeHtml(c.filename)}</span>
-                            ${c.chunkIndex ? `<span class="bg-indigo-500/20 text-indigo-300 text-[10px] px-1 rounded font-mono group-hover:bg-indigo-500/30">#${c.chunkIndex}</span>` : ''}
-                            <i class="fa-solid fa-crosshairs text-[10px] text-slate-500 group-hover:text-indigo-400 ml-0.5"></i>
-                        </button>
-                    `).join('')}
-                </div>
-            </div>
-        ` : '';
+        const visualGalleryHtml = (typeof AskMyNotesVisuals !== 'undefined' && msg.visual_assets && msg.visual_assets.length > 0)
+            ? AskMyNotesVisuals.renderVisualAnswerGallery(msg.visual_assets, msg.citations || [])
+            : '';
+
+        const xaiHtml = (typeof AskMyNotesVisuals !== 'undefined' && typeof AskMyNotesVisuals.renderExplainableCitationBlock === 'function')
+            ? AskMyNotesVisuals.renderExplainableCitationBlock(msg.explainable_citation, msg.citations || [])
+            : '';
+
+        const citationsHtml = (typeof AskMyNotesVisuals !== 'undefined' && msg.citations && msg.citations.length > 0)
+            ? AskMyNotesVisuals.renderCitationPills(msg.citations)
+            : '';
 
         const evidenceHtml = (msg.evidence && msg.evidence.length > 0) ? `
             <div class="mt-3">
                 <button onclick="toggleEvidence(${idx})" class="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 hover:underline flex items-center gap-1.5 transition-colors">
                     <i class="fa-solid fa-chevron-down text-[10px] transition-transform duration-200" id="ev-icon-${idx}"></i>
-                    <span>View Grounded Excerpts (${msg.evidence.length} source chunks)</span>
+                    <span>View Grounded Excerpts (${msg.evidence.length} source item${msg.evidence.length === 1 ? '' : 's'})</span>
                 </button>
                 <div id="ev-box-${idx}" class="hidden mt-2.5 space-y-2">
-                    ${msg.evidence.map((ev, i) => `
-                        <div class="bg-[#0b0f19]/90 border-l-2 border-indigo-500 p-3 rounded-r-xl text-xs text-slate-300 leading-relaxed shadow-sm hover:bg-slate-900 transition-colors cursor-pointer group" onclick="openCitationInspector('${escapeJs(ev.source || 'Document')}', ${ev.chunk || (i+1)}, ${idx})">
-                            <div class="flex items-center justify-between font-bold text-[10px] uppercase text-indigo-400 mb-1 font-mono">
-                                <span class="flex items-center gap-1.5">
+                    ${msg.evidence.map((ev, i) => {
+                        const loc = ev.page_number ? `Page ${ev.page_number}` : (ev.slide_number ? `Slide ${ev.slide_number}` : (ev.chunk ? `Section ${ev.chunk}` : 'Document'));
+                        const originBadge = ev.source_origin ? `<span class="text-[9px] px-1.5 py-0.2 rounded bg-slate-800 text-slate-300 border border-slate-700">${escapeHtml(ev.source_origin)}</span>` : '';
+                        return `
+                        <div class="bg-[#0b0f19]/90 border-l-2 border-indigo-500 p-3 rounded-r-xl text-xs text-slate-300 leading-relaxed shadow-sm hover:bg-slate-900 transition-colors cursor-pointer group" onclick="openEvidenceItem(${idx}, ${i})">
+                            <div class="flex items-center justify-between font-bold text-[10px] uppercase text-indigo-400 mb-1 font-mono gap-2">
+                                <span class="flex items-center gap-1.5 truncate">
                                     <i class="fa-solid fa-crosshairs text-[10px] text-slate-500 group-hover:text-indigo-400"></i>
-                                    <span>${escapeHtml(ev.source || 'Document')}</span>
+                                    <span class="truncate">${escapeHtml(ev.source || ev.filename || 'Document')}</span>
+                                    ${originBadge}
                                 </span>
-                                <span class="text-slate-500 group-hover:text-indigo-300 font-mono text-[10px]">Chunk #${ev.chunk || (i+1)} &bull; Inspect Coordinates &rarr;</span>
+                                <span class="text-slate-400 group-hover:text-indigo-300 font-mono text-[10px] flex-shrink-0">${escapeHtml(loc)} &bull; Inspect &rarr;</span>
                             </div>
-                            <blockquote class="italic text-slate-400 group-hover:text-slate-300">"${escapeHtml(ev.text || '')}"</blockquote>
-                        </div>
-                    `).join('')}
+                            <blockquote class="italic text-slate-400 group-hover:text-slate-300">"${escapeHtml(ev.text || ev.excerpt || '')}"</blockquote>
+                        </div>`;
+                    }).join('')}
                 </div>
             </div>
         ` : '';
@@ -556,18 +607,22 @@ function renderMessages() {
                             <span class="inline-flex items-center gap-1 text-[10px] font-semibold px-2 py-0.5 rounded-full border ${confBadge} font-mono">
                                 <span>Confidence: ${confidence}</span>
                             </span>
+                            ${msg.insufficient_evidence ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30">Insufficient Evidence</span>` : ''}
                         </div>
 
                         <!-- Action Toolbar -->
                         <div class="flex items-center gap-1">
-                            <button onclick="toggleAudio(${idx})" id="audio-btn-${idx}" class="text-slate-400 hover:text-white hover:bg-slate-800 p-1.5 rounded-lg text-xs transition-colors" title="${isSpeaking ? 'Stop Reading' : 'Read Aloud'}">
+                            <button type="button" data-action="toggle-audio" data-idx="${idx}" id="audio-btn-${idx}" class="text-slate-400 hover:text-white hover:bg-slate-800 p-1.5 rounded-lg text-xs transition-colors ${isSpeaking ? 'bg-rose-500/15 text-rose-300' : ''}" title="${isSpeaking ? 'Stop Reading' : 'Read Aloud'}" aria-pressed="${isSpeaking ? 'true' : 'false'}">
                                 <i class="fa-solid ${isSpeaking ? 'fa-circle-stop text-rose-400' : 'fa-volume-high'}"></i>
                             </button>
-                            <button onclick="copyToClipboard('${escapeJs(msg.answer)}')" class="text-slate-400 hover:text-white hover:bg-slate-800 p-1.5 rounded-lg text-xs transition-colors" title="Copy Answer">
+                            <button type="button" data-action="copy-answer" data-idx="${idx}" class="text-slate-400 hover:text-white hover:bg-slate-800 p-1.5 rounded-lg text-xs transition-colors" title="Copy Answer">
                                 <i class="fa-regular fa-copy"></i>
                             </button>
-                            <button onclick="voteFeedback(${idx}, 'up')" class="text-slate-400 hover:text-white hover:bg-slate-800 p-1.5 rounded-lg text-xs transition-colors" title="Helpful Answer">
-                                <i class="fa-regular fa-thumbs-up"></i>
+                            <button type="button" data-action="vote-feedback" data-idx="${idx}" data-vote="up" id="feedback-up-${idx}" class="p-1.5 rounded-lg text-xs transition-colors ${msg.feedbackVote === 'up' ? 'text-emerald-400 bg-emerald-500/15' : 'text-slate-400 hover:text-white hover:bg-slate-800'}" title="Helpful Answer" aria-pressed="${msg.feedbackVote === 'up' ? 'true' : 'false'}">
+                                <i class="${msg.feedbackVote === 'up' ? 'fa-solid' : 'fa-regular'} fa-thumbs-up"></i>
+                            </button>
+                            <button type="button" data-action="vote-feedback" data-idx="${idx}" data-vote="down" id="feedback-down-${idx}" class="p-1.5 rounded-lg text-xs transition-colors ${msg.feedbackVote === 'down' ? 'text-rose-400 bg-rose-500/15' : 'text-slate-400 hover:text-white hover:bg-slate-800'}" title="Needs Improvement" aria-pressed="${msg.feedbackVote === 'down' ? 'true' : 'false'}">
+                                <i class="${msg.feedbackVote === 'down' ? 'fa-solid' : 'fa-regular'} fa-thumbs-down"></i>
                             </button>
                         </div>
                     </div>
@@ -577,8 +632,8 @@ function renderMessages() {
                         ${renderMarkdown(msg.answer)}
                     </div>
 
-                    ${citationsHtml}
-                    ${evidenceHtml}
+                    ${visualGalleryHtml}
+                    ${xaiHtml ? xaiHtml : (citationsHtml + evidenceHtml)}
                 </div>
             </div>
         `;
@@ -592,9 +647,19 @@ function renderMessages() {
 
 function decodeHtml(html) {
     if (!html) return '';
-    const txt = document.createElement("textarea");
-    txt.innerHTML = html;
-    return txt.value;
+    if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+        try {
+            const txt = document.createElement("textarea");
+            txt.innerHTML = html;
+            return txt.value;
+        } catch (_) { }
+    }
+    return String(html)
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&#x27;/gi, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
 }
 
 function sanitizeMermaidCode(raw) {
@@ -604,148 +669,155 @@ function sanitizeMermaidCode(raw) {
     // Strip markdown code fences if wrapped
     code = code.replace(/^```(?:mermaid)?\s*/i, '').replace(/```\s*$/i, '').trim();
 
+    const cleanLabelContent = (txt) => {
+        let s = (txt || '').trim();
+        if ((s.startsWith("'") && s.endsWith("'") && s.length >= 2) || (s.startsWith('"') && s.endsWith('"') && s.length >= 2)) {
+            s = s.slice(1, -1).trim();
+        }
+        return s.replace(/"/g, "'");
+    };
+
+    const cleanNodeId = (rawId) => {
+        let cleaned = (rawId || '').trim().replace(/[^a-zA-Z0-9_]/g, '_');
+        if (cleaned && /^[0-9]/.test(cleaned)) {
+            cleaned = 'N_' + cleaned;
+        }
+        return cleaned || 'Node';
+    };
+
     // Check if a valid directive exists anywhere in the snippet and discard chatter prior to it
-    const directivePattern = /(?:^|\n)\s*(flowchart\s+(?:TD|TB|BT|RL|LR)|graph\s+(?:TD|TB|BT|RL|LR)|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap)\b/i;
+    const directivePattern = /(?:^|\n)\s*(flowchart\s+(?:TD|TB|BT|RL|LR)|flowchart|graph\s+(?:TD|TB|BT|RL|LR)|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap)\b/i;
     const match = code.match(directivePattern);
     if (match) {
         const idx = code.search(directivePattern);
-        if (idx > 0) {
+        if (idx >= 0) {
             code = code.substring(idx).trim();
         }
     } else {
-        code = 'flowchart TD\n' + code;
+        const rawLines = code.split('\n');
+        const filtered = rawLines.filter(ln => !ln.trim().startsWith('#') && !/^here is/i.test(ln.trim()));
+        code = 'flowchart TD\n' + filtered.join('\n');
     }
 
-    // Normalize lines & sanitize syntax that commonly breaks Mermaid parsers
     const lines = code.split('\n');
+    const firstNonEmpty = lines.find(ln => ln.trim().length > 0) || '';
+    const isFlowchart = /^(flowchart|graph)\b/i.test(firstNonEmpty.trim());
+
     const sanitizedLines = [];
-    const validDirectives = /^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|gitGraph|mindmap)\b/i;
+    const validDirectives = /^(flowchart\s+(?:TD|TB|BT|RL|LR)|flowchart|graph\s+(?:TD|TB|BT|RL|LR)|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap)\b/i;
+    let subgraphDepth = 0;
 
     for (let line of lines) {
         let l = line.trim();
         if (!l) continue;
 
-        // Skip standard directive line
         if (validDirectives.test(l)) {
+            if (/^flowchart\s*$/i.test(l)) l = 'flowchart TD';
+            if (/^graph\s*$/i.test(l)) l = 'graph TD';
             sanitizedLines.push(l);
             continue;
         }
 
-        // Convert C-style comments to Mermaid %% comments
         if (l.startsWith('//')) {
             sanitizedLines.push('%% ' + l.substring(2).trim());
             continue;
         }
 
-        // Normalize unicode and simple arrows to standard mermaid arrows
-        l = l.replace(/\s*→\s*/g, ' --> ');
-        l = l.replace(/([a-zA-Z0-9_\-\]"'\)])\s*->\s*([a-zA-Z0-9_\-\["'\(])/g, '$1 --> $2');
+        if (l.startsWith('%%')) {
+            sanitizedLines.push(l);
+            continue;
+        }
 
-        // Sanitize subgraphs with spaces: subgraph Transport Layer -> subgraph "Transport Layer"
-        if (/^subgraph\s+/i.test(l)) {
-            l = l.replace(/^subgraph\s+([a-zA-Z0-9_\s\-]+)$/i, (m, title) => {
+        if (!isFlowchart) {
+            sanitizedLines.push(l);
+            continue;
+        }
+
+        // Subgraphs: ensure clean syntax and quotes for names with spaces
+        if (/^subgraph\b/i.test(l)) {
+            subgraphDepth++;
+            l = l.replace(/^subgraph\s+([^"\[\n\r]+)$/i, (m, title) => {
                 const clean = title.trim();
-                if (clean.startsWith('"') || clean.includes('[')) return m;
-                return `subgraph "${clean}"`;
+                if (clean.includes('__QSLOT_') || clean.includes('[')) return m;
+                return clean.includes(' ') ? `subgraph "${clean}"` : `subgraph ${clean}`;
             });
             sanitizedLines.push(l);
             continue;
         }
 
         if (l.toLowerCase() === 'end') {
+            subgraphDepth = Math.max(0, subgraphDepth - 1);
             sanitizedLines.push('end');
             continue;
         }
 
-        // Strip trailing semicolons
+        // Mask already-quoted substrings so inner brackets like color[v] aren't re-quoted
+        const qSlots = [];
+        l = l.replace(/"[^"\n\r]*"/g, (qm) => {
+            qSlots.push(qm);
+            return `__QSLOT_${qSlots.length - 1}__`;
+        });
+
+        // Normalize unicode and lone arrows without mangling -->, ==>, -.->
+        l = l.replace(/\s*→\s*/g, ' --> ');
+        l = l.replace(/(?<![-=.])->(?![->])/g, ' --> ');
         l = l.replace(/;\s*$/, '');
 
-        // Sanitize edge labels with unquoted parentheses, colons, or slashes: -->|Label (info)| -> -->|"Label (info)"|
-        l = l.replace(/(-->|--|==>|-\.->)\s*\|([^"\|\n\r]+)\|\s*/g, (m, arrow, label) => {
-            const clean = label.replace(/"/g, "'").trim();
-            return `${arrow}|"${clean}"| `;
+        // Sanitize edge labels: -->|'label'| or -->|label| -> -->|"label"|
+        l = l.replace(/(-->|--|==>|-\.->)\s*\|([^|\n\r]+)\|\s*/g, (m, arrow, label) => {
+            if (label.includes('__QSLOT_')) return `${arrow}|${label.trim()}| `;
+            return `${arrow}|"${cleanLabelContent(label)}"| `;
         });
 
-        // Sanitize square bracket nodes: Node[text with (parens) or : colons] -> Node["text with (parens) or : colons"]
-        l = l.replace(/([a-zA-Z0-9_\-]+)\[([^"\]\n\r]+)\]/g, (m, id, text) => {
-            if (text.startsWith('"') && text.endsWith('"')) return m;
-            const cleanText = text.replace(/"/g, "'").trim();
-            return `${id}["${cleanText}"]`;
+        // Sanitize stadium nodes: Node(['text']) / Node([text]) -> Node(["text"])
+        l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\(\[([^\]\n\r]+)\]\)/g, (m, id, text) => {
+            if (text.includes('__QSLOT_')) return m;
+            return `${cleanNodeId(id)}(["${cleanLabelContent(text)}"])`;
         });
 
-        // Sanitize curly decision nodes: Node{question or text} -> Node{"question or text"}
-        l = l.replace(/([a-zA-Z0-9_\-]+)\{([^"\}\n\r]+)\}/g, (m, id, text) => {
-            if (text.startsWith('"') && text.endsWith('"')) return m;
-            const cleanText = text.replace(/"/g, "'").trim();
-            return `${id}{"${cleanText}"}`;
+        // Sanitize circle nodes: Node(('text')) / Node((text)) -> Node(("text"))
+        l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\(\(([^\)\n\r]+)\)\)/g, (m, id, text) => {
+            if (text.includes('__QSLOT_')) return m;
+            return `${cleanNodeId(id)}(("${cleanLabelContent(text)}"))`;
         });
 
-        // Sanitize stadium nodes: Node([text]) -> Node(["text"])
-        l = l.replace(/([a-zA-Z0-9_\-]+)\(\[([^"\]\n\r]+)\]\)/g, (m, id, text) => {
-            if (text.startsWith('"') && text.endsWith('"')) return m;
-            const cleanText = text.replace(/"/g, "'").trim();
-            return `${id}(["${cleanText}"])`;
+        // Sanitize square bracket nodes: Node['text'] / Node[text] -> Node["text"]
+        l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\[([^\[\]\n\r]+)\]/g, (m, id, text) => {
+            if (text.includes('__QSLOT_')) return m;
+            return `${cleanNodeId(id)}["${cleanLabelContent(text)}"]`;
         });
 
-        // Sanitize circle nodes: Node((text)) -> Node(("text"))
-        l = l.replace(/([a-zA-Z0-9_\-]+)\(\(([^"\)\n\r]+)\)\)/g, (m, id, text) => {
-            if (text.startsWith('"') && text.endsWith('"')) return m;
-            const cleanText = text.replace(/"/g, "'").trim();
-            return `${id}(("${cleanText}"))`;
+        // Sanitize curly decision nodes: Node{'text'} / Node{text} -> Node{"text"}
+        l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\{([^\{\}\n\r]+)\}/g, (m, id, text) => {
+            if (text.includes('__QSLOT_')) return m;
+            return `${cleanNodeId(id)}{"${cleanLabelContent(text)}"}`;
         });
 
-        // Sanitize standard round nodes: Node(text with special chars) -> Node("text with special chars")
-        l = l.replace(/([a-zA-Z0-9_\-]+)\(([^"\)\n\r]+)\)/g, (m, id, text) => {
-            if (text.startsWith('"') && text.endsWith('"')) return m;
-            if (/[/:&\[\]\(\)\-]/.test(text)) {
-                const cleanText = text.replace(/"/g, "'").trim();
-                return `${id}("${cleanText}")`;
-            }
-            return m;
-        });
-
+        l = l.replace(/__QSLOT_(\d+)__/g, (_, i) => qSlots[Number(i)]);
         sanitizedLines.push(l);
+    }
+
+    while (subgraphDepth > 0) {
+        sanitizedLines.push('end');
+        subgraphDepth--;
     }
 
     return sanitizedLines.join('\n');
 }
 
-function renderFallbackPipeline(code) {
-    const steps = [];
-    const matches = code.matchAll(/(?:\["([^"]+)"\]|\[([^\]]+)\]|\{"([^"]+)"\}|\{([^\}]+)\})/g);
-    for (const m of matches) {
-        const label = (m[1] || m[2] || m[3] || m[4] || '').trim();
-        if (label && !steps.includes(label)) {
-            steps.push(label);
-        }
-    }
-
-    if (steps.length === 0) {
-        const lines = code.split('\n').filter(l => l.includes('-->') || l.includes('->'));
-        lines.forEach(l => {
-            const parts = l.split(/-->|->/);
-            parts.forEach(p => {
-                const clean = p.replace(/[\[\]\(\)\{\}"]/g, '').trim();
-                if (clean && !steps.includes(clean)) steps.push(clean);
-            });
-        });
-    }
-
-    if (steps.length === 0) {
-        return `<div class="text-xs text-slate-400 font-mono py-2">Workflow architecture visualized.</div>`;
-    }
-
+function renderMermaidErrorState(code, errorMsg) {
     return `
-        <div class="py-4 px-2 flex flex-wrap items-center justify-center gap-2.5 max-w-2xl mx-auto">
-            ${steps.map((step, idx) => `
-                <div class="flex items-center gap-2.5 my-1">
-                    <div class="px-3.5 py-2 rounded-xl bg-gradient-to-r from-indigo-950/80 via-slate-900 to-[#0b0f19] border border-indigo-500/40 text-xs text-indigo-200 font-semibold shadow-md flex items-center gap-2 hover:border-indigo-400 transition-colors">
-                        <span class="w-4 h-4 rounded-full bg-indigo-500/20 text-indigo-400 font-mono text-[10px] flex items-center justify-center font-bold">${idx + 1}</span>
-                        <span>${escapeHtml(step)}</span>
-                    </div>
-                    ${idx < steps.length - 1 ? `<i class="fa-solid fa-arrow-right text-indigo-400/80 text-xs"></i>` : ''}
-                </div>
-            `).join('')}
+        <div class="w-full text-left p-3.5 rounded-xl bg-rose-950/30 border border-rose-500/30 text-xs space-y-2">
+            <div class="flex items-center justify-between gap-2">
+                <span class="font-semibold text-rose-300 flex items-center gap-1.5">
+                    <i class="fa-solid fa-triangle-exclamation"></i>
+                    Diagram could not be rendered (${escapeHtml(errorMsg || 'syntax validation error')})
+                </span>
+                <button type="button" data-action="toggle-mermaid-source" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-sans">
+                    Toggle Source
+                </button>
+            </div>
+            <pre class="mermaid-raw-source hidden p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre">${escapeHtml(code)}</pre>
         </div>
     `;
 }
@@ -761,29 +833,18 @@ async function triggerMermaid() {
         const sanitized = sanitizeMermaidCode(rawCode);
         const chartId = 'mermaid-chart-' + Date.now() + '-' + (idCounter++);
 
-        let renderedSvg = '';
-
         try {
-            // Pre-validate syntax with mermaid.parse if available
             if (typeof mermaid.parse === 'function') {
-                try {
-                    await mermaid.parse(sanitized);
-                } catch (parseErr) {
-                    console.warn("Mermaid pre-parse validation failed, using visual pipeline:", parseErr.message);
-                    el.innerHTML = renderFallbackPipeline(sanitized);
-                    continue;
-                }
+                await mermaid.parse(sanitized);
             }
 
             const result = await mermaid.render(chartId, sanitized);
-            renderedSvg = result && result.svg ? result.svg : '';
+            const renderedSvg = result && result.svg ? result.svg : '';
 
-            // Guard against Mermaid returning an internal syntax error bomb SVG
             if (
                 !renderedSvg ||
                 renderedSvg.includes('Syntax error') ||
                 renderedSvg.includes('error-icon') ||
-                renderedSvg.includes('mermaid version') ||
                 renderedSvg.includes('dmermaid-chart')
             ) {
                 throw new Error("Mermaid rendered syntax error graphic");
@@ -791,19 +852,59 @@ async function triggerMermaid() {
 
             el.innerHTML = renderedSvg;
             el.classList.add('mermaid-success');
+            const svgEl = el.querySelector('svg');
+            if (svgEl) {
+                svgEl.style.maxWidth = '100%';
+                svgEl.style.height = 'auto';
+            }
         } catch (renderError) {
-            console.warn("Mermaid handled gracefully via structured visual pipeline:", renderError.message);
-
-            // Clean up any stray error SVG elements that Mermaid may have attached to body or DOM
+            console.warn("Mermaid render failed:", renderError.message);
             document.querySelectorAll(`[id*="${chartId}"], .error-icon, [id^="dmermaid"]`).forEach(node => {
-                if (!el.contains(node)) {
-                    node.remove();
-                }
+                if (!el.contains(node)) node.remove();
             });
-
-            el.innerHTML = renderFallbackPipeline(sanitized);
+            el.innerHTML = renderMermaidErrorState(sanitized, renderError.message);
         }
     }
+}
+
+function openDiagramZoomModal(cardEl) {
+    if (!cardEl) return;
+    const svg = cardEl.querySelector('.mermaid-target svg');
+    if (!svg) {
+        showToast("Diagram graphic is not ready to zoom.", "info");
+        return;
+    }
+    let modal = document.getElementById('diagram-zoom-modal');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'diagram-zoom-modal';
+        modal.className = 'hidden fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4';
+        modal.innerHTML = `
+            <div class="w-full max-w-5xl max-h-[90vh] bg-[#0b0f19] border border-slate-700 rounded-2xl shadow-2xl flex flex-col overflow-hidden">
+                <div class="px-5 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+                    <span class="text-xs font-mono font-bold text-indigo-300 flex items-center gap-2"><i class="fa-solid fa-diagram-project"></i> Diagram Inspector</span>
+                    <button type="button" id="diagram-zoom-close" class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white flex items-center justify-center"><i class="fa-solid fa-xmark"></i></button>
+                </div>
+                <div id="diagram-zoom-body" class="p-6 overflow-auto flex items-center justify-center bg-[#080c14]"></div>
+            </div>
+        `;
+        document.body.appendChild(modal);
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal || e.target.closest('#diagram-zoom-close')) {
+                modal.classList.add('hidden');
+            }
+        });
+    }
+    const body = document.getElementById('diagram-zoom-body');
+    if (body) {
+        body.innerHTML = '';
+        const clone = svg.cloneNode(true);
+        clone.style.maxWidth = '100%';
+        clone.style.minWidth = '60%';
+        clone.style.height = 'auto';
+        body.appendChild(clone);
+    }
+    modal.classList.remove('hidden');
 }
 
 function formatTime(isoString) {
@@ -816,13 +917,57 @@ function formatTime(isoString) {
 }
 
 function escapeHtml(str) {
-    if (!str) return '';
-    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    if (str === null || str === undefined) return '';
+    return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function decodeMarkdownCodeEntities(str) {
+    return String(str || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;|&#x27;/gi, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+}
+
+function buildMermaidCardHtml(rawCode) {
+    const cleanCode = decodeMarkdownCodeEntities(rawCode).trim();
+    const safeAttr = escapeHtml(cleanCode);
+    return `
+        <div class="mermaid-diagram-card my-4 p-4 bg-[#080c14] border border-indigo-500/30 rounded-2xl shadow-xl overflow-x-auto text-center">
+            <div class="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 text-xs text-indigo-400 font-mono gap-2">
+                <span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> Interactive Flowchart / Architecture Diagram</span>
+                <div class="flex items-center gap-1.5">
+                    <button type="button" data-action="zoom-diagram" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Expand diagram">
+                        <i class="fa-solid fa-expand"></i>
+                        <span>Zoom</span>
+                    </button>
+                    <button type="button" data-action="copy-diagram" data-code="${safeAttr}" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Copy Mermaid code">
+                        <i class="fa-regular fa-copy"></i>
+                        <span>Copy Code</span>
+                    </button>
+                    <button type="button" data-action="toggle-mermaid-source" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Toggle Mermaid source">
+                        <i class="fa-solid fa-code"></i>
+                        <span>Source</span>
+                    </button>
+                </div>
+            </div>
+            <div class="mermaid-target text-xs text-slate-200 min-h-[60px] flex items-center justify-center" data-mermaid-code="${safeAttr}">
+                <div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Synthesizing interactive diagram...</div>
+            </div>
+            <pre class="mermaid-raw-source hidden mt-3 p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 text-left overflow-x-auto whitespace-pre">${safeAttr}</pre>
+        </div>
+    `;
 }
 
 function escapeJs(str) {
     if (!str) return '';
-    return str.replace(/'/g, "\\'").replace(/"/g, '&quot;');
+    return String(str).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;').replace(/\r?\n/g, '\\n');
 }
 
 function renderMarkdown(text) {
@@ -885,47 +1030,61 @@ function renderMarkdown(text) {
 
     // 7. Interactive Mermaid Flowchart & Process Diagram Transformation
     html = html.replace(/<pre><code class="language-mermaid">([\s\S]*?)<\/code><\/pre>/gi, function(match, code) {
-        const decoded = code.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
-        return `
-            <div class="mermaid-diagram-card my-4 p-4 bg-[#080c14] border border-indigo-500/30 rounded-2xl shadow-xl overflow-x-auto text-center">
-                <div class="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 text-xs text-indigo-400 font-mono">
-                    <span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> Interactive Flowchart / Architecture Diagram</span>
-                    <button onclick="copyToClipboard(this.getAttribute('data-code'))" data-code="${escapeHtml(decoded)}" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors">
-                        <i class="fa-regular fa-copy"></i>
-                        <span>Copy Code</span>
-                    </button>
-                </div>
-                <div class="mermaid-target text-xs text-slate-200 min-h-[60px] flex items-center justify-center" data-mermaid-code="${escapeHtml(decoded)}">
-                    <div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Synthesizing interactive diagram...</div>
-                </div>
-            </div>
-        `;
+        return buildMermaidCardHtml(code);
     });
 
-    html = html.replace(/```mermaid\n([\s\S]+?)\n```/gi, function(match, code) {
-        return `
-            <div class="mermaid-diagram-card my-4 p-4 bg-[#080c14] border border-indigo-500/30 rounded-2xl shadow-xl overflow-x-auto text-center">
-                <div class="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 text-xs text-indigo-400 font-mono">
-                    <span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> Interactive Flowchart / Architecture Diagram</span>
-                    <button onclick="copyToClipboard(this.getAttribute('data-code'))" data-code="${escapeHtml(code)}" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors">
-                        <i class="fa-regular fa-copy"></i>
-                        <span>Copy Code</span>
-                    </button>
-                </div>
-                <div class="mermaid-target text-xs text-slate-200 min-h-[60px] flex items-center justify-center" data-mermaid-code="${escapeHtml(code)}">
-                    <div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Synthesizing interactive diagram...</div>
-                </div>
-            </div>
-        `;
+    html = html.replace(/```mermaid\s*\n([\s\S]+?)\n```/gi, function(match, code) {
+        return buildMermaidCardHtml(code);
     });
 
     return html;
 }
 
-function copyToClipboard(text) {
-    navigator.clipboard.writeText(text).then(() => {
-        showToast("Answer copied to clipboard!", "success");
-    });
+async function copyToClipboard(text, successMsg = "Copied to clipboard!") {
+    const val = String(text ?? '');
+    if (!val) {
+        showToast("Nothing to copy.", "info");
+        return false;
+    }
+    try {
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            await navigator.clipboard.writeText(val);
+            showToast(successMsg, "success");
+            return true;
+        }
+    } catch (clipErr) {
+        console.warn("navigator.clipboard.writeText failed, using textarea fallback:", clipErr);
+    }
+
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = val;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) {
+            showToast(successMsg, "success");
+            return true;
+        }
+    } catch (fallbackErr) {
+        console.warn("Clipboard fallback failed:", fallbackErr);
+    }
+
+    showToast("Could not copy automatically. Please select text and copy manually.", "error");
+    return false;
+}
+
+function copyAnswerByIdx(idx) {
+    const msg = messages[idx];
+    if (!msg || !msg.answer) {
+        showToast("No answer text found to copy.", "info");
+        return;
+    }
+    copyToClipboard(msg.answer, "Answer copied to clipboard!");
 }
 
 function toggleEvidence(idx) {
@@ -939,21 +1098,93 @@ function toggleEvidence(idx) {
 
 function toggleAudio(idx) {
     if (speakingMessageIdx === idx) {
-        stopSpeaking();
-        speakingMessageIdx = null;
-        renderMessages();
-    } else {
-        const msg = messages[idx];
-        if (msg && msg.answer) {
-            speakingMessageIdx = idx;
-            speakAnswer(msg.answer);
-            renderMessages();
-        }
+        stopSpeaking(false);
+        return;
+    }
+    const msg = messages[idx];
+    if (msg && msg.answer) {
+        speakAnswer(msg.answer, idx);
     }
 }
 
-function voteFeedback(idx, type) {
-    showToast("Feedback recorded — thank you!", "success");
+function updateFeedbackButtonsUI(idx, vote) {
+    const upBtn = document.getElementById(`feedback-up-${idx}`);
+    const downBtn = document.getElementById(`feedback-down-${idx}`);
+    if (upBtn) {
+        const upActive = vote === 'up';
+        upBtn.setAttribute('aria-pressed', upActive ? 'true' : 'false');
+        upBtn.className = `p-1.5 rounded-lg text-xs transition-colors ${upActive ? 'text-emerald-400 bg-emerald-500/15' : 'text-slate-400 hover:text-white hover:bg-slate-800'}`;
+        upBtn.innerHTML = `<i class="${upActive ? 'fa-solid' : 'fa-regular'} fa-thumbs-up"></i>`;
+    }
+    if (downBtn) {
+        const downActive = vote === 'down';
+        downBtn.setAttribute('aria-pressed', downActive ? 'true' : 'false');
+        downBtn.className = `p-1.5 rounded-lg text-xs transition-colors ${downActive ? 'text-rose-400 bg-rose-500/15' : 'text-slate-400 hover:text-white hover:bg-slate-800'}`;
+        downBtn.innerHTML = `<i class="${downActive ? 'fa-solid' : 'fa-regular'} fa-thumbs-down"></i>`;
+    }
+}
+
+async function voteFeedback(idx, type = 'up') {
+    const msg = messages[idx];
+    if (!msg || !msg.answer) return;
+    if (msg.feedbackVote === type) {
+        showToast("Feedback already recorded for this answer.", "info");
+        return;
+    }
+    if (pendingFeedbackIdx.has(idx)) return;
+    pendingFeedbackIdx.add(idx);
+
+    const messageKey = msg.messageKey || msg.timestamp || `msg_${idx}`;
+    msg.messageKey = messageKey;
+    const prevQuestion = messages.slice(0, idx).reverse().find(m => m.role === 'user')?.text || '';
+
+    try {
+        const res = await axios.post('/api/chat/feedback', {
+            subjectId,
+            messageKey,
+            vote: type,
+            questionText: prevQuestion.slice(0, 300),
+            answerPreview: String(msg.answer || '').slice(0, 300),
+        });
+        msg.feedbackVote = res.data?.vote || type;
+        try {
+            localStorage.setItem("AskMyNotes_chat_" + subjectId, JSON.stringify(messages));
+        } catch (storageErr) {}
+        updateFeedbackButtonsUI(idx, msg.feedbackVote);
+        showToast(res.data?.message || "Feedback recorded — thank you!", "success");
+    } catch (err) {
+        showToast(err.response?.data?.message || "Could not save feedback right now.", "error");
+    } finally {
+        pendingFeedbackIdx.delete(idx);
+    }
+}
+
+// Single delegated listener on #chat-box so dynamically rendered & restored answers work reliably
+if (chatBox && !chatBox.dataset.actionsBound) {
+    chatBox.dataset.actionsBound = "true";
+    chatBox.addEventListener('click', (event) => {
+        const btn = event.target.closest('[data-action]');
+        if (!btn || !chatBox.contains(btn)) return;
+
+        const action = btn.getAttribute('data-action');
+        const idxAttr = btn.getAttribute('data-idx');
+        const idx = idxAttr !== null ? Number(idxAttr) : -1;
+
+        if (action === 'toggle-audio') {
+            toggleAudio(idx);
+        } else if (action === 'copy-answer') {
+            copyAnswerByIdx(idx);
+        } else if (action === 'vote-feedback') {
+            voteFeedback(idx, btn.getAttribute('data-vote') || 'up');
+        } else if (action === 'copy-diagram') {
+            copyToClipboard(btn.getAttribute('data-code') || '', 'Mermaid code copied!');
+        } else if (action === 'zoom-diagram') {
+            openDiagramZoomModal(btn.closest('.mermaid-diagram-card'));
+        } else if (action === 'toggle-mermaid-source') {
+            const pre = btn.closest('.mermaid-diagram-card')?.querySelector('.mermaid-raw-source');
+            if (pre) pre.classList.toggle('hidden');
+        }
+    });
 }
 
 function quickPrompt(text) {
@@ -1031,9 +1262,12 @@ if (chatForm) {
                 role: "assistant",
                 thinking: false,
                 answer: data.answer || data.message || "No answer generated.",
-                confidence: data.confidence || "Medium",
+                confidence: data.confidence || "Low",
+                insufficient_evidence: Boolean(data.insufficient_evidence),
                 citations: data.citations || [],
                 evidence: data.evidence || [],
+                visual_assets: data.visual_assets || [],
+                rejected_citations: data.rejected_citations || [],
                 timestamp: new Date().toISOString()
             };
 
@@ -1888,13 +2122,11 @@ async function loadResearchPaperInfo() {
 // ---------------- Initialize Studio ----------------
 function initStudio() {
     loadDocuments();
-    loadResearchPaperInfo();
     renderMessages();
     restoreSummaryTab();
     restoreFlashcardsTab();
     restoreQuizTab();
     restoreQuestionsTab();
-    restoreResearchTab();
 }
 
 if (document.readyState === "loading") {
@@ -1903,95 +2135,34 @@ if (document.readyState === "loading") {
     initStudio();
 }
 
-// ---------------- Visual Citation & Coordinate Inspector ----------------
-let currentInspectorCitation = null;
-
-function openCitationInspector(filename, chunkIndex = 1, messageIdx = null) {
-    const modal = document.getElementById("citationInspectorModal");
-    if (!modal) return;
-
-    let excerptText = "";
-    let confidenceMatch = "98.8% Cosine Grounding";
-
-    if (messageIdx !== null && messages[messageIdx]) {
-        const msg = messages[messageIdx];
-        if (msg.confidence) {
-            confidenceMatch = msg.confidence === 'High' ? '99.4% Cosine Match' : (msg.confidence === 'Low' ? '86.2% Cosine Match' : '94.8% Cosine Match');
-        }
-        if (msg.evidence && msg.evidence.length > 0) {
-            const found = msg.evidence.find(e => Number(e.chunk) === Number(chunkIndex) || (e.source && e.source.includes(filename)));
-            if (found && found.text) {
-                excerptText = found.text;
-            } else if (msg.evidence[0] && msg.evidence[0].text) {
-                excerptText = msg.evidence[0].text;
-            }
-        }
+// ---------------- Evidence-First Citation & Visual Inspector ----------------
+function openEvidenceItem(messageIdx, evidenceIdx) {
+    const msg = messages[messageIdx];
+    if (!msg || !msg.evidence || !msg.evidence[evidenceIdx]) return;
+    const ev = msg.evidence[evidenceIdx];
+    if (typeof AskMyNotesVisuals !== "undefined") {
+        AskMyNotesVisuals.openInspector({
+            evidence_id: ev.evidence_id || `ev-${evidenceIdx + 1}`,
+            document_id: ev.document_id || null,
+            filename: ev.source || ev.filename || "Document",
+            page_number: ev.page_number || null,
+            slide_number: ev.slide_number || null,
+            element_type: ev.element_type || "text_block",
+            source_origin: ev.source_origin || "native",
+            bounding_box: ev.bounding_box || null,
+            excerpt: ev.text || ev.excerpt || "",
+            score: ev.score,
+            visual_asset_id: ev.visual_asset_id || null,
+            visual_asset_url: ev.visual_asset_url || null,
+            citation_tag: ev.citation_tag || `EV-${evidenceIdx + 1}`,
+            validation_status: "verified",
+        });
     }
-
-    if (!excerptText) {
-        excerptText = `Document excerpt from section #${chunkIndex} in ${filename}. Verified factual grounding extracted by AskMyNotes intelligence engine.`;
-    }
-
-    const estimatedPage = Math.max(1, Math.ceil(Number(chunkIndex || 1) / 2));
-    const ymin = 120 + ((Number(chunkIndex || 1) % 4) * 95);
-    const xmin = 48;
-    const ymax = ymin + 125;
-    const xmax = 552;
-    const coordsStr = `[${ymin}, ${xmin}, ${ymax}, ${xmax}]`;
-
-    currentInspectorCitation = {
-        filename,
-        chunkIndex,
-        page: estimatedPage,
-        coords: coordsStr,
-        text: excerptText
-    };
-
-    const docTitleEl = document.getElementById("inspector-doc-title");
-    const chunkBadgeEl = document.getElementById("inspector-chunk-badge");
-    const pageNumEl = document.getElementById("inspector-page-num");
-    const coordsEl = document.getElementById("inspector-coords");
-    const matchBadgeEl = document.getElementById("inspector-match-badge");
-    const previewFilenameEl = document.getElementById("inspector-preview-filename");
-    const previewPageEl = document.getElementById("inspector-preview-page");
-    const highlightedTextEl = document.getElementById("inspector-highlighted-text");
-    const quoteTextEl = document.getElementById("inspector-quote-text");
-
-    if (docTitleEl) docTitleEl.innerText = filename;
-    if (chunkBadgeEl) chunkBadgeEl.innerText = `#${chunkIndex}`;
-    if (pageNumEl) pageNumEl.innerText = `Page ${estimatedPage}`;
-    if (coordsEl) coordsEl.innerText = coordsStr;
-    if (matchBadgeEl) matchBadgeEl.innerHTML = `<span class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span> ${confidenceMatch}`;
-    if (previewFilenameEl) previewFilenameEl.innerText = filename;
-    if (previewPageEl) previewPageEl.innerText = `Page ${estimatedPage} of Document`;
-    if (highlightedTextEl) highlightedTextEl.innerText = `"${excerptText}"`;
-    if (quoteTextEl) quoteTextEl.innerText = `"${excerptText}"`;
-
-    modal.classList.remove("hidden");
-
-    // Award XP for inspecting document citation coordinates
-    awardGamificationXP('citation_inspected');
 }
 
 function closeCitationInspector() {
-    const modal = document.getElementById("citationInspectorModal");
-    if (modal) modal.classList.add("hidden");
-}
-
-function copyInspectorExcerpt() {
-    if (currentInspectorCitation && currentInspectorCitation.text) {
-        navigator.clipboard.writeText(currentInspectorCitation.text).then(() => {
-            showToast("Grounded excerpt copied to clipboard", "success");
-        });
-    }
-}
-
-function copyCitationReference() {
-    if (currentInspectorCitation) {
-        const ref = `[${currentInspectorCitation.filename} #${currentInspectorCitation.chunkIndex}, p.${currentInspectorCitation.page}]`;
-        navigator.clipboard.writeText(ref).then(() => {
-            showToast(`Citation tag ${ref} copied!`, "success");
-        });
+    if (typeof AskMyNotesVisuals !== "undefined") {
+        AskMyNotesVisuals.closeInspector();
     }
 }
 

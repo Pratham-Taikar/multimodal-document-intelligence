@@ -1,0 +1,229 @@
+"""Integration tests for Global Research Studio (subject-independent papers, versioning, persistence, IDOR)."""
+
+import io
+import uuid
+import pytest
+import pymupdf
+from httpx import AsyncClient
+
+from app.db.session import async_session_factory
+from app.models.entities import Document, User
+from app.services.ai_cascade import AIResponse, ai_cascade
+
+
+def _build_pdf_bytes(text: str) -> bytes:
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), text, fontsize=12)
+    buf = doc.tobytes()
+    doc.close()
+    return buf
+
+
+@pytest.fixture
+async def two_users():
+    u1 = User(id=uuid.uuid4(), email=f"res_a_{uuid.uuid4().hex[:6]}@test.local", name="Researcher A")
+    u2 = User(id=uuid.uuid4(), email=f"res_b_{uuid.uuid4().hex[:6]}@test.local", name="Researcher B")
+    async with async_session_factory() as session:
+        session.add_all([u1, u2])
+        await session.commit()
+        await session.refresh(u1)
+        await session.refresh(u2)
+    return u1, u2
+
+
+@pytest.mark.asyncio
+async def test_global_research_studio_lifecycle_and_idor(
+    async_client: AsyncClient,
+    two_users,
+    monkeypatch,
+):
+    user_a, user_b = two_users
+    headers_a = {"X-User-Id": str(user_a.id)}
+    headers_b = {"X-User-Id": str(user_b.id)}
+
+    call_counter = {"count": 0}
+
+    async def fake_generate(prompt, **kwargs):
+        call_counter["count"] += 1
+        return AIResponse(
+            text=f"Grounded Paper Analysis #{call_counter['count']} based on [EV-1].",
+            provider="mock_provider",
+            model="mock-model-1",
+        )
+
+    monkeypatch.setattr(ai_cascade, "generate", fake_generate)
+
+    # 1. Upload research paper WITHOUT any subject
+    pdf_v1 = _build_pdf_bytes(
+        "Attention Is All You Need. The Transformer architecture relies entirely on self-attention [1]."
+    )
+    up_res = await async_client.post(
+        "/api/v1/research/papers/upload?async_mode=false",
+        files={"file": ("transformer_v1.pdf", io.BytesIO(pdf_v1), "application/pdf")},
+        data={"display_name": "Transformer Paper"},
+        headers=headers_a,
+    )
+    assert up_res.status_code == 201
+    doc = up_res.json()
+    paper_id = doc["id"]
+    assert doc["subject_id"] is None
+    assert doc["document_scope"] == "research"
+    assert doc["processing_status"] == "completed"
+    assert doc["active_version_number"] == 1
+
+    # 2. User A can list and reopen their own paper; User B cannot see or access it
+    list_a = await async_client.get("/api/v1/research/papers", headers=headers_a)
+    assert list_a.status_code == 200
+    assert any(item["document"]["id"] == paper_id for item in list_a.json())
+
+    list_b = await async_client.get("/api/v1/research/papers", headers=headers_b)
+    assert list_b.status_code == 200
+    assert not any(item["document"]["id"] == paper_id for item in list_b.json())
+
+    get_b = await async_client.get(f"/api/v1/research/papers/{paper_id}", headers=headers_b)
+    assert get_b.status_code == 404
+
+    del_b = await async_client.delete(f"/api/v1/research/papers/{paper_id}", headers=headers_b)
+    assert del_b.status_code == 404
+
+    # 3. Generate breakdown analysis -> persisted & cached on reopen
+    an_1 = await async_client.post(
+        f"/api/v1/research/papers/{paper_id}/analyses",
+        json={"analysis_mode": "breakdown", "force_regenerate": False},
+        headers=headers_a,
+    )
+    assert an_1.status_code == 200
+    a1_data = an_1.json()
+    assert a1_data["status"] == "completed"
+    assert a1_data["revision_number"] == 1
+    assert a1_data["was_cached"] is False
+    assert len(a1_data["citations"]) >= 1
+    assert call_counter["count"] == 1
+
+    # Reopening returns persisted record WITHOUT calling AI again
+    an_reopen = await async_client.post(
+        f"/api/v1/research/papers/{paper_id}/analyses",
+        json={"analysis_mode": "breakdown", "force_regenerate": False},
+        headers=headers_a,
+    )
+    assert an_reopen.status_code == 200
+    assert an_reopen.json()["id"] == a1_data["id"]
+    assert an_reopen.json()["was_cached"] is True
+    assert call_counter["count"] == 1
+
+    # 4. Regenerate creates revision 2 while preserving revision 1
+    an_regen = await async_client.post(
+        f"/api/v1/research/papers/{paper_id}/analyses",
+        json={"analysis_mode": "breakdown", "force_regenerate": True},
+        headers=headers_a,
+    )
+    assert an_regen.status_code == 200
+    a2_data = an_regen.json()
+    assert a2_data["revision_number"] == 2
+    assert a2_data["id"] != a1_data["id"]
+    assert a2_data["was_cached"] is False
+    assert call_counter["count"] == 2
+
+    hist_res = await async_client.get(
+        f"/api/v1/research/papers/{paper_id}/analyses", headers=headers_a
+    )
+    assert hist_res.status_code == 200
+    assert len(hist_res.json()) == 2
+
+    # 5. Upload a new version (v2) without losing historical v1 analyses
+    pdf_v2 = _build_pdf_bytes(
+        "Revised Transformer Paper v2: Multi-head attention projects queries, keys, and values."
+    )
+    ver_res = await async_client.post(
+        f"/api/v1/research/papers/{paper_id}/versions?async_mode=false",
+        files={"file": ("transformer_v2.pdf", io.BytesIO(pdf_v2), "application/pdf")},
+        headers=headers_a,
+    )
+    assert ver_res.status_code == 201
+    v2_doc = ver_res.json()
+    assert v2_doc["active_version_number"] == 2
+    assert len(v2_doc["versions"]) == 2
+
+    # Historical v1 analysis is still intact and reopenable
+    reopen_old = await async_client.get(
+        f"/api/v1/research/analyses/{a1_data['id']}", headers=headers_a
+    )
+    assert reopen_old.status_code == 200
+    assert reopen_old.json()["id"] == a1_data["id"]
+
+    # 6. Failed processing can be retried safely
+    async with async_session_factory() as session:
+        db_doc = await session.get(Document, uuid.UUID(paper_id))
+        db_doc.processing_status = "failed"
+        db_doc.processing_error = "Simulated transient parser failure"
+        await session.commit()
+
+    retry_res = await async_client.post(
+        f"/api/v1/research/papers/{paper_id}/retry?async_mode=false",
+        headers=headers_a,
+    )
+    assert retry_res.status_code == 200
+    assert retry_res.json()["processing_status"] == "completed"
+    assert retry_res.json()["processing_error"] is None
+
+    # 7. Delete paper soft-deletes it cleanly
+    del_a = await async_client.delete(f"/api/v1/research/papers/{paper_id}", headers=headers_a)
+    assert del_a.status_code == 204
+    after_del = await async_client.get(f"/api/v1/research/papers/{paper_id}", headers=headers_a)
+    assert after_del.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_auth_sync_resilience_and_invalid_upload_error_handling(
+    async_client: AsyncClient,
+):
+    # Duplicate email rows must NOT trigger MultipleResultsFound 500 on /api/v1/auth/sync
+    uid_suffix = uuid.uuid4().hex[:8]
+    dup_email = f"dup_{uid_suffix}@test.local"
+    mongo_1 = f"mongo_dup_1_{uid_suffix}"
+    mongo_other = f"mongo_dup_other_{uid_suffix}"
+    async with async_session_factory() as session:
+        session.add(User(id=uuid.uuid4(), email=dup_email, name="User One", mongo_id=mongo_1))
+        await session.commit()
+
+    res1 = await async_client.post(
+        "/api/v1/auth/sync",
+        json={"mongo_user_id": mongo_1, "email": dup_email, "name": "User One"},
+    )
+    assert res1.status_code == 200
+    user_id = res1.json()["user_id"]
+
+    # Syncing again with same email and a different mongo_user_id resolves deterministically
+    res2 = await async_client.post(
+        "/api/v1/auth/sync",
+        json={"mongo_user_id": mongo_other, "email": dup_email, "name": "User Updated"},
+    )
+    assert res2.status_code == 200
+
+    # Unsupported extension returns clean 400 (not 500)
+    bad_ext = await async_client.post(
+        "/api/v1/research/papers/upload?async_mode=false",
+        files={"file": ("malware.exe", io.BytesIO(b"MZ..."), "application/octet-stream")},
+        headers={"X-User-Id": user_id},
+    )
+    assert bad_ext.status_code == 400
+
+    # Corrupted PDF with bad signature returns 400; malformed PDF body after %PDF- persists failed status cleanly in sync mode
+    bad_sig_pdf = await async_client.post(
+        "/api/v1/research/papers/upload?async_mode=false",
+        files={"file": ("not_a_pdf.pdf", io.BytesIO(b"not a valid pdf header"), "application/pdf")},
+        headers={"X-User-Id": user_id},
+    )
+    assert bad_sig_pdf.status_code == 400
+
+    bad_body_pdf = await async_client.post(
+        "/api/v1/research/papers/upload?async_mode=false",
+        files={"file": ("corrupt_body.pdf", io.BytesIO(b"%PDF-1.4\n%%corrupted-stream-data"), "application/pdf")},
+        headers={"X-User-Id": user_id},
+    )
+    assert bad_body_pdf.status_code == 201
+    assert bad_body_pdf.json()["processing_status"] == "failed"
+    assert bad_body_pdf.json()["processing_error"]
+
+

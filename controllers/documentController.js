@@ -10,6 +10,7 @@ const {
   chunkText 
 } = require('../services/documentProcessor');
 const User = require('../models/User');
+const backendClient = require('../services/backendClient');
 
 exports.uploadDocuments = async (req, res) => {
   try {
@@ -37,7 +38,33 @@ exports.uploadDocuments = async (req, res) => {
     subject.notes.push(...newFiles);
     await subject.save();
 
+    const userDoc = await User.findById(req.session.userId).lean().catch(() => null);
+    let pgIdentity = null;
+    if (userDoc) {
+      try {
+        pgIdentity = await backendClient.syncIdentity(userDoc, subject);
+      } catch (syncErr) {
+        console.warn('FastAPI identity sync skipped (using local fallback):', syncErr.message);
+      }
+    }
+
     for (const file of files) {
+      // 1. Index into canonical PostgreSQL + PyMuPDF + RapidOCR + VisualAsset pipeline
+      if (pgIdentity && pgIdentity.subjectId) {
+        try {
+          await backendClient.uploadSubjectDocument(
+            pgIdentity.userId,
+            pgIdentity.subjectId,
+            file,
+            userDoc
+          );
+          console.log(`Indexed in FastAPI multimodal pipeline: ${file.originalname}`);
+        } catch (pgErr) {
+          console.warn(`FastAPI document upload failed for ${file.originalname}:`, pgErr.message);
+        }
+      }
+
+      // 2. Preserve legacy MongoDB chunk indexing for fallback/study generation compatibility
       try {
         await processDocument(
           file.buffer,

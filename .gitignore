@@ -55,6 +55,7 @@ pgdata/
 .postgres_data/
 scripts/*.json
 *.log
+scratch/
 
 # IDE & OS
 .vscode/
