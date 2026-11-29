@@ -261,7 +261,7 @@ function parseAnalysisSections(markdownText) {
     if (!markdownText) return [];
     const text = String(markdownText).trim();
 
-    const headingRe = /^###\s+(.+)$/gm;
+    const headingRe = /^#{2,3}\s+(.+)$/gm;
     const matches = [...text.matchAll(headingRe)];
 
     if (matches.length === 0) {
@@ -284,19 +284,22 @@ function parseAnalysisSections(markdownText) {
         const low = rawTitle.toLowerCase();
         let icon = 'fa-bookmark text-slate-400';
         if (low.includes('overview')) icon = 'fa-book-open text-indigo-400';
-        else if (low.includes('abstract')) icon = 'fa-feather text-amber-400';
-        else if (low.includes('problem')) icon = 'fa-circle-question text-rose-400';
-        else if (low.includes('objective')) icon = 'fa-bullseye text-emerald-400';
+        else if (low.includes('system architecture') || low.includes('architecture') || low.includes('pipeline')) icon = 'fa-diagram-project text-indigo-400';
+        else if (low.includes('metadata') || low.includes('title')) icon = 'fa-file-lines text-blue-400';
+        else if (low.includes('abstract') || low.includes('executive summary') || low.includes('summary') || low.includes('goal') || low.includes('objective')) icon = 'fa-bullseye text-violet-400';
+        else if (low.includes('problem') || low.includes('gap')) icon = 'fa-circle-question text-rose-400';
+        else if (low.includes('contribution') || low.includes('novelty')) icon = 'fa-award text-amber-400';
         else if (low.includes('method') || low.includes('workflow') || low.includes('formulation')) icon = 'fa-layer-group text-blue-400';
-        else if (low.includes('experiment') || low.includes('setup')) icon = 'fa-flask text-purple-400';
-        else if (low.includes('result') || low.includes('finding')) icon = 'fa-chart-line text-emerald-400';
-        else if (low.includes('limitation')) icon = 'fa-triangle-exclamation text-amber-400';
-        else if (low.includes('takeaway')) icon = 'fa-key text-cyan-400';
+        else if (low.includes('algorithm') || low.includes('procedure') || low.includes('pseudocode')) icon = 'fa-code text-cyan-400';
+        else if (low.includes('experiment') || low.includes('setup') || low.includes('benchmark') || low.includes('training')) icon = 'fa-flask text-purple-400';
+        else if (low.includes('result') || low.includes('finding') || low.includes('empirical')) icon = 'fa-chart-line text-emerald-400';
+        else if (low.includes('limitation') || low.includes('edge case') || low.includes('failure') || low.includes('vulnerabilit') || low.includes('flaw')) icon = 'fa-triangle-exclamation text-amber-400';
+        else if (low.includes('takeaway') || low.includes('recommendation')) icon = 'fa-key text-cyan-400';
         else if (low.includes('bibtex') || low.includes('citation')) icon = 'fa-quote-left text-indigo-400';
-        else if (low.includes('strength')) icon = 'fa-thumbs-up text-emerald-400';
-        else if (low.includes('concern') || low.includes('weakness')) icon = 'fa-circle-exclamation text-rose-400';
-        else if (low.includes('reproducibility')) icon = 'fa-code-branch text-blue-400';
-        else if (low.includes('recommendation') || low.includes('verdict')) icon = 'fa-gavel text-violet-400';
+        else if (low.includes('strength') || low.includes('soundness')) icon = 'fa-thumbs-up text-emerald-400';
+        else if (low.includes('concern') || low.includes('weakness') || low.includes('claim')) icon = 'fa-circle-exclamation text-rose-400';
+        else if (low.includes('reproducibility') || low.includes('open science')) icon = 'fa-code-branch text-blue-400';
+        else if (low.includes('verdict') || low.includes('chair') || low.includes('decision')) icon = 'fa-gavel text-violet-400';
 
         sections.push({
             id: `section-${i + 1}`,
@@ -392,36 +395,83 @@ async function triggerResearchMermaid() {
     for (const el of targets) {
         el.setAttribute('data-rendered', 'true');
         const rawCode = el.getAttribute('data-mermaid-code') || el.innerText;
-        const sanitized = typeof sanitizeMermaidCode === 'function' ? sanitizeMermaidCode(rawCode) : rawCode;
-        const chartId = 'research-mermaid-' + Date.now() + '-' + (idCounter++);
-        try {
+        let sanitized = typeof sanitizeMermaidCode === 'function' ? sanitizeMermaidCode(rawCode) : rawCode;
+        let chartId = 'research-mermaid-' + Date.now() + '-' + (idCounter++);
+
+        const cleanupMermaidArtifacts = (id) => {
+            document.querySelectorAll(`[id*="${id}"], .error-icon, [id^="dmermaid"], .mermaid-syntax-error`).forEach(node => {
+                if (!el.contains(node)) {
+                    try { node.remove(); } catch (_) {}
+                }
+            });
+        };
+
+        const attemptRender = async (code, cid) => {
             if (typeof mermaid.parse === 'function') {
-                await mermaid.parse(sanitized);
+                await mermaid.parse(code);
             }
-            const result = await mermaid.render(chartId, sanitized);
+            const result = await mermaid.render(cid, code);
             const renderedSvg = result && result.svg ? result.svg : '';
             if (!renderedSvg || renderedSvg.includes('Syntax error') || renderedSvg.includes('error-icon')) {
                 throw new Error("Mermaid syntax error graphic");
             }
-            el.innerHTML = renderedSvg;
+            return renderedSvg;
+        };
+
+        let rendered = false;
+        try {
+            const svg = await attemptRender(sanitized, chartId);
+            cleanupMermaidArtifacts(chartId);
+            el.innerHTML = svg;
             el.classList.add('mermaid-success');
             const svgEl = el.querySelector('svg');
             if (svgEl) {
                 svgEl.style.maxWidth = '100%';
                 svgEl.style.height = 'auto';
             }
+            rendered = true;
         } catch (err) {
             console.warn("Research Studio Mermaid render error:", err.message);
-            document.querySelectorAll(`[id*="${chartId}"], .error-icon, [id^="dmermaid"]`).forEach(node => {
-                if (!el.contains(node)) node.remove();
-            });
+            cleanupMermaidArtifacts(chartId);
+        }
+
+        if (!rendered && typeof attemptClientMermaidRepair === 'function') {
+            const repaired = attemptClientMermaidRepair(sanitized);
+            if (repaired && repaired !== sanitized) {
+                chartId = 'research-repair-' + Date.now() + '-' + (idCounter++);
+                try {
+                    const svg = await attemptRender(repaired, chartId);
+                    cleanupMermaidArtifacts(chartId);
+                    el.innerHTML = svg;
+                    el.classList.add('mermaid-success');
+                    const svgEl = el.querySelector('svg');
+                    if (svgEl) {
+                        svgEl.style.maxWidth = '100%';
+                        svgEl.style.height = 'auto';
+                    }
+                    rendered = true;
+                } catch (repErr) {
+                    console.warn("Research Studio Mermaid repair failed:", repErr.message);
+                    cleanupMermaidArtifacts(chartId);
+                }
+            }
+        }
+
+        if (!rendered) {
+            cleanupMermaidArtifacts(chartId);
             el.innerHTML = `
-                <div class="w-full text-left p-3.5 rounded-xl bg-rose-950/30 border border-rose-500/30 text-xs space-y-2">
-                    <span class="font-semibold text-rose-300 flex items-center gap-1.5">
-                        <i class="fa-solid fa-triangle-exclamation"></i>
-                        Architecture diagram could not be rendered (${esc(err.message)})
-                    </span>
-                    <pre class="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre">${esc(sanitized)}</pre>
+                <div class="mermaid-diagram-fallback w-full text-left p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="font-medium text-slate-300 flex items-center gap-1.5">
+                            <i class="fa-solid fa-circle-info text-indigo-400"></i>
+                            An accurate architecture diagram could not be generated for this section. You can still view the written description.
+                        </span>
+                        <button type="button" onclick="this.closest('.mermaid-target').querySelector('.mermaid-raw-source')?.classList.toggle('hidden')"
+                            class="px-2.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-sans transition-colors">
+                            Source
+                        </button>
+                    </div>
+                    <pre class="mermaid-raw-source hidden p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-400 overflow-x-auto whitespace-pre">${esc(sanitized)}</pre>
                 </div>
             `;
         }
@@ -499,9 +549,13 @@ function renderAnalysisResult(data) {
     const paperName = activePaperDetail?.document?.display_name || "Research_Paper";
     const safeFileBase = paperName.replace(/[^a-zA-Z0-9_\-]/g, "_");
 
-    const badge = data.was_cached
-        ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">Persisted Revision #${data.revision_number}</span>`
-        : `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Newly Generated Revision #${data.revision_number}</span>`;
+    const isFallback = (data.model_provider === 'evidence_fallback' || data.provider === 'evidence_fallback' || data.model_name === 'evidence_preserving_extraction');
+
+    const badge = isFallback
+        ? `<span class="text-[10px] font-mono px-2.5 py-0.5 rounded-full bg-amber-500/10 text-amber-300 border border-amber-500/30 flex items-center gap-1.5 shadow-sm"><i class="fa-solid fa-triangle-exclamation text-amber-400"></i> Evidence-Preserving Fallback</span>`
+        : (data.was_cached
+            ? `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-400 border border-emerald-500/30">Persisted Revision #${data.revision_number}</span>`
+            : `<span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Newly Generated Revision #${data.revision_number}</span>`);
 
     const rawContent = String(data.content || "No content generated.");
 
@@ -614,6 +668,11 @@ function renderAnalysisResult(data) {
                 <span class="text-[11px] font-mono text-slate-400">${esc(data.model_provider || "")} ${data.model_name ? `(${esc(data.model_name)})` : ""}</span>
             </div>
             <div class="flex items-center gap-2 flex-wrap">
+                <button type="button" onclick="openAnalysisMode(activeAnalysisMode, true)"
+                    class="text-xs px-3 py-1.5 rounded-lg ${isFallback ? 'bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white font-semibold shadow-md shadow-indigo-500/20' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'} flex items-center gap-1.5 transition-all" title="Force AI regeneration bypassing cache">
+                    <i class="fa-solid fa-rotate-right text-[11px]"></i>
+                    <span>Regenerate AI Analysis</span>
+                </button>
                 <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(rawContent)}')); showToast('Full analysis copied to clipboard!', 'success')"
                     class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-colors">
                     <i class="fa-regular fa-copy text-[11px]"></i>

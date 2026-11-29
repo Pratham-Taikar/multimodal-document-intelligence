@@ -147,3 +147,86 @@ def test_sanitize_preserves_complex_labels_and_quotes():
     assert res.valid is True
 
 
+def test_classify_diagram_intent():
+    from app.services.diagrams import classify_diagram_intent
+
+    # Positive classification & architecture & workflow queries
+    req, kind, dtype = classify_diagram_intent("Tell me about the types of medium")
+    assert req is True
+    assert kind == "classification"
+    assert dtype == "flowchart TD"
+
+    req, kind, dtype = classify_diagram_intent("Explain the working of BFS with a flowchart")
+    assert req is True
+    assert kind == "algorithm"
+    assert dtype == "flowchart TD"
+
+    req, kind, dtype = classify_diagram_intent("Show the architecture of a RAG system")
+    assert req is True
+    assert kind == "architecture"
+    assert dtype == "flowchart TD"
+
+    req, kind, dtype = classify_diagram_intent("Explain the types of transmission media")
+    assert req is True
+    assert kind == "classification"
+    assert dtype == "flowchart TD"
+
+    # Negative definition and summary queries
+    req, kind, _ = classify_diagram_intent("What is the definition of BFS?")
+    assert req is False
+    assert kind == "none"
+
+    req, kind, _ = classify_diagram_intent("Give me a short summary of this chapter")
+    assert req is False
+    assert kind == "none"
+
+    req, kind, _ = classify_diagram_intent("Define transmission media")
+    assert req is False
+    assert kind == "none"
+
+
+def test_deterministic_fallback_diagram_generation():
+    from app.services.diagrams import generate_deterministic_fallback_diagram
+
+    answer_text = """
+    Physical transmission media are generally categorized into:
+
+    1. **Copper Media**: Includes twisted pair cables and coaxial cables used for electrical signals.
+    2. **Optical Fiber Media**: Transmits modulated light pulses through glass fibers.
+    3. **Wireless Media**: Uses electromagnetic frequencies such as radio waves and microwaves.
+    """
+    fallback = generate_deterministic_fallback_diagram(
+        "Tell me about the types of medium",
+        answer_text,
+        "classification",
+    )
+    assert fallback is not None
+    assert "flowchart TD" in fallback
+    assert 'Root["Transmission Media"]' in fallback or 'Root["Medium"]' in fallback
+    assert 'C1["Copper Media"]' in fallback
+    assert 'C2["Optical Fiber Media"]' in fallback
+    assert 'C3["Wireless Media"]' in fallback
+
+    res = validate_mermaid_diagram(fallback)
+    assert res.valid is True
+    assert res.edge_count >= 3
+
+
+def test_attempt_controlled_diagram_repair_unquoted_nodes():
+    from app.services.diagrams import attempt_controlled_diagram_repair
+
+    malformed = """flowchart TD
+    Transmission Media --> Guided Media
+    Transmission Media --> Unguided Media
+    Guided Media --> Twisted Pair Cable & Coaxial Cable
+    Unguided Media --> Radio Waves
+    """
+    repaired = attempt_controlled_diagram_repair(malformed, "classification")
+    assert 'Transmission_Media["Transmission Media"]' in repaired
+    assert 'Guided_Media["Guided Media"]' in repaired
+
+    res = validate_mermaid_diagram(repaired)
+    assert res.valid is True
+    assert res.node_count >= 4
+
+

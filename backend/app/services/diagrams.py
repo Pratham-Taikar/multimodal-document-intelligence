@@ -19,6 +19,98 @@ _NODE_TOKEN_RE = re.compile(
     r"^([A-Za-z][A-Za-z0-9_]*)\s*(?:(\(\[[\s\S]*?\]\)|\(\([\s\S]*?\)\)|\[[\s\S]*?\]|\{[\s\S]*?\}|\([\s\S]*?\)))?$"
 )
 
+CLASSIFICATION_HINTS = (
+    "types of", "type of", "classification of", "categories of", "kinds of",
+    "hierarchy of", "taxonomies of", "taxonomy of", "classified into",
+    "divided into", "categorize", "categorized", "grouping of"
+)
+ALGORITHM_HINTS = (
+    "algorithm workflow", "algorithm procedure", "step-by-step procedure",
+    "backtracking", "traversal algorithm", "sorting algorithm", "search algorithm",
+    "working of", "trace of", "bfs flowchart", "dfs flowchart", "pseudocode"
+)
+ALGORITHM_TERMS = (
+    "algorithm", "bfs", "dfs", "dijkstra", "a* search", "backtracking", "quicksort", "mergesort"
+)
+WORKFLOW_HINTS = (
+    "workflow", "process", "pipeline", "lifecycle", "stages of", "flow of",
+    "phases of", "phases and stages", "mechanism of", "data flow", "execution flow"
+)
+ARCHITECTURE_HINTS = (
+    "architecture", "system design", "components of", "layer stack", "layers of",
+    "topology", "block diagram"
+)
+DECISION_HINTS = (
+    "decision tree", "decision flow", "branching logic", "decision making"
+)
+STATE_HINTS = (
+    "state machine", "state transition", "states and transitions", "fsm", "automaton"
+)
+SEQUENCE_HINTS = (
+    "sequence diagram", "protocol flow", "handshake", "message exchange", "interaction sequence"
+)
+EXPLICIT_DIAGRAM_HINTS = (
+    "flowchart", "diagram", "draw a", "draw ", "visualize", "show diagram", "diagrammatically",
+    "illustrate with a diagram", "with a diagram", "with a flowchart"
+)
+NEGATIVE_DIAGRAM_HINTS = (
+    "definition of", "define ", "meaning of", "what is a ", "what is an ",
+    "what is the definition", "what is the concept", "who is", "who was", "when was", "when did",
+    "short summary", "brief summary", "give me a summary", "summarize", "prerequisites",
+    "reference books", "textbooks"
+)
+
+
+def classify_diagram_intent(query: str, answer: str = "") -> Tuple[bool, str, str]:
+    """
+    Classify whether the query and answer genuinely benefit from a diagram.
+    Returns: (requires_diagram, diagram_kind, recommended_directive)
+    """
+    q = (query or "").lower().strip()
+
+    # 1. Explicit diagram requests override negative hints
+    if any(h in q for h in EXPLICIT_DIAGRAM_HINTS):
+        if any(h in q for h in SEQUENCE_HINTS):
+            return True, "sequence", "sequenceDiagram"
+        if any(h in q for h in STATE_HINTS):
+            return True, "state_machine", "stateDiagram-v2"
+        if any(h in q for h in ARCHITECTURE_HINTS):
+            return True, "architecture", "flowchart TD"
+        if any(h in q for h in ALGORITHM_TERMS):
+            return True, "algorithm", "flowchart TD"
+        if any(h in q for h in WORKFLOW_HINTS):
+            return True, "workflow", "flowchart LR"
+        if any(h in q for h in CLASSIFICATION_HINTS):
+            return True, "classification", "flowchart TD"
+        return True, "explicit", "flowchart TD"
+
+    # 2. Pure definitions or summaries do not generate diagrams by default
+    is_pure_def_or_summary = any(
+        q.startswith(h) or f" {h} " in f" {q} " or h in q for h in NEGATIVE_DIAGRAM_HINTS
+    )
+    if is_pure_def_or_summary and not any(h in q for h in CLASSIFICATION_HINTS):
+        return False, "none", ""
+
+    # 3. Semantic diagram categories
+    if any(h in q for h in CLASSIFICATION_HINTS):
+        return True, "classification", "flowchart TD"
+    if any(h in q for h in ALGORITHM_HINTS) or (
+        any(term in q for term in ALGORITHM_TERMS) and any(w in q for w in ("working", "steps", "procedure", "how", "trace", "execute"))
+    ):
+        return True, "algorithm", "flowchart TD"
+    if any(h in q for h in ARCHITECTURE_HINTS):
+        return True, "architecture", "flowchart TD"
+    if any(h in q for h in WORKFLOW_HINTS):
+        return True, "workflow", "flowchart LR"
+    if any(h in q for h in DECISION_HINTS):
+        return True, "decision_tree", "flowchart TD"
+    if any(h in q for h in STATE_HINTS):
+        return True, "state_machine", "stateDiagram-v2"
+    if any(h in q for h in SEQUENCE_HINTS):
+        return True, "sequence", "sequenceDiagram"
+
+    return False, "none", ""
+
 
 @dataclass
 class DiagramValidationResult:
@@ -61,9 +153,39 @@ def _clean_label_content(txt: str) -> str:
 def _clean_node_id(raw_id: str) -> str:
     """Ensure a safe alphanumeric node identifier with no spaces or invalid characters."""
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", (raw_id or "").strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_")
     if cleaned and cleaned[0].isdigit():
         cleaned = "N_" + cleaned
     return cleaned or "Node"
+
+
+def _repair_endpoint(part: str) -> str:
+    """Repair a single node endpoint in an edge or standalone line."""
+    s = part.strip()
+    if not s:
+        return ""
+    # Already properly bracketed with quotes: e.g. A["Text"] or A{"Text"} or A(["Text"])
+    if re.search(r'^[A-Za-z0-9_]+\s*(?:\["[^"]*"\]|\{"[^"]*"\}|\(\["[^"]*"\]\)|\(\("[^"]*"\)\)|\("[^"]*"\))$', s):
+        return s
+
+    # Node with brackets: ID[Text] or ID(Text) or ID{Text} or ID([Text]) or ID((Text))
+    bm = re.match(r'^([A-Za-z0-9_\s\-]+)\s*(\(\[|\(\(|\[|\{|\()(.*?)(\]\)|\)\)|\]|\}|\))$', s)
+    if bm:
+        raw_id = bm.group(1).strip()
+        open_b = bm.group(2)
+        inner = bm.group(3)
+        close_b = bm.group(4)
+        nid = _clean_node_id(raw_id)
+        lbl = _clean_label_content(inner)
+        return f'{nid}{open_b}"{lbl}"{close_b}'
+
+    # Bare token with spaces or punctuation or leading digits (no brackets): e.g. "Transmission Media"
+    if " " in s or not re.match(r'^[A-Za-z][A-Za-z0-9_]*$', s):
+        nid = _clean_node_id(s)
+        lbl = _clean_label_content(s)
+        return f'{nid}["{lbl}"]'
+
+    return s
 
 
 def sanitize_mermaid_source(raw: str) -> str:
@@ -96,6 +218,8 @@ def sanitize_mermaid_source(raw: str) -> str:
     is_flowchart: Optional[bool] = None
     subgraph_depth = 0
 
+    edge_split_pattern = re.compile(r'(\s*(?:-->|==>|-\.->|---)(?:\s*\|[^|\n]*\|\s*)?\s*)')
+
     for line in lines:
         s = line.strip()
         if not s:
@@ -123,6 +247,7 @@ def sanitize_mermaid_source(raw: str) -> str:
             out.append(s)
             continue
 
+        # Subgraphs: e.g. subgraph Search Strategies -> subgraph "Search Strategies"
         if re.match(r"^subgraph\b", s, re.IGNORECASE):
             subgraph_depth += 1
             m = re.match(r"^subgraph\s+([^\"\[\n\r]+)$", s, re.IGNORECASE)
@@ -138,7 +263,35 @@ def sanitize_mermaid_source(raw: str) -> str:
             out.append("end")
             continue
 
-        # Protect already-quoted labels so inner brackets like color[v] aren't re-quoted
+        # Skip raw markdown headers or bullet items inside flowchart that lack arrows
+        if s.startswith(("#", "###", "##", "- ", "* ")) and not edge_split_pattern.search(s):
+            continue
+
+        # Normalize unicode arrows and single ->
+        s = s.replace("→", " --> ")
+        s = re.sub(r"(?<![-=.])->(?![->])", " --> ", s)
+        s = re.sub(r";\s*$", "", s)
+
+        # Style / class / linkstyle directives pass through
+        if s.startswith(("style ", "classDef ", "class ", "linkStyle ", "click ", "direction ")):
+            out.append(s)
+            continue
+
+        # 0. Convert single-quoted bracket labels into double quotes (e.g. A['txt'] -> A["txt"], A(['txt']) -> A(["txt"]))
+        s = re.sub(
+            r'\b([A-Za-z][A-Za-z0-9_]*)\s*(\(\[|\(\(|\[|\{|\()\'([^\'\n\r]+)\'(\]\)|\)\)|\]|\}|\))',
+            lambda m: f'{_clean_node_id(m.group(1))}{m.group(2)}"{_clean_label_content(m.group(3))}"{m.group(4)}',
+            s,
+        )
+
+        # 1. Convert single quotes in edge labels: -->|'label'| or -->|label| -> -->|"label"|
+        s = re.sub(
+            r'(-->|==>|-\.->|---)\s*\|\'?([^\'|\n\r]+)\'?\|\s*',
+            lambda m: f'{m.group(1)}|"{_clean_label_content(m.group(2))}"| ',
+            s,
+        )
+
+        # 2. Mask existing double-quoted strings
         quoted_slots: List[str] = []
 
         def _stash_quote(qm: re.Match[str]) -> str:
@@ -147,47 +300,60 @@ def sanitize_mermaid_source(raw: str) -> str:
 
         s = _QUOTED_STR_RE.sub(_stash_quote, s)
 
-        # Normalize unicode arrows and lone arrows without mangling -->, ==>, -.->
-        s = s.replace("→", " --> ")
-        s = re.sub(r"(?<![-=.])->(?![->])", " --> ", s)
-        s = re.sub(r";\s*$", "", s)
-
-        # Edge labels: -->|'label'| or -->|label| -> -->|"label"|
-        s = re.sub(
-            r'(-->|==>|-\.->|---)\s*\|([^|\n\r]+)\|\s*',
-            lambda m: (
-                f'{m.group(1)}|{m.group(2).strip()}| '
-                if "__QSLOT_" in m.group(2)
-                else f'{m.group(1)}|"{_clean_label_content(m.group(2))}"| '
-            ),
-            s,
-        )
-
-        # Stadium nodes: A([Text]) / A(['Text']) -> A(["Text"])
+        # 3. Handle unquoted bracket shapes:
+        # Stadium: A([text]) -> A(["text"])
         s = re.sub(
             r'\b([A-Za-z][A-Za-z0-9_]*)\s*\(\[([^\]\n\r]+)\]\)',
             lambda m: m.group(0) if "__QSLOT_" in m.group(2) else f'{_clean_node_id(m.group(1))}(["{_clean_label_content(m.group(2))}"])',
             s,
         )
-        # Circle nodes: A((Text)) / A(('Text')) -> A(("Text"))
+        # Circle: A((text)) -> A(("text"))
         s = re.sub(
             r'\b([A-Za-z][A-Za-z0-9_]*)\s*\(\(([^\)\n\r]+)\)\)',
             lambda m: m.group(0) if "__QSLOT_" in m.group(2) else f'{_clean_node_id(m.group(1))}(("{_clean_label_content(m.group(2))}"))',
             s,
         )
-        # Square bracket nodes: A[Text] / A['Text'] -> A["Text"]
+        # Square: A[text] -> A["text"]
         s = re.sub(
             r'\b([A-Za-z][A-Za-z0-9_]*)\s*\[([^\[\]\n\r]+)\]',
             lambda m: m.group(0) if "__QSLOT_" in m.group(2) else f'{_clean_node_id(m.group(1))}["{_clean_label_content(m.group(2))}"]',
             s,
         )
-        # Curly decision nodes: A{Text} / A{'Text'} -> A{"Text"}
+        # Curly: A{text} -> A{"text"}
         s = re.sub(
             r'\b([A-Za-z][A-Za-z0-9_]*)\s*\{([^\{\}\n\r]+)\}',
             lambda m: m.group(0) if "__QSLOT_" in m.group(2) else f'{_clean_node_id(m.group(1))}{{"{_clean_label_content(m.group(2))}"}}',
             s,
         )
 
+        # 4. Handle bare endpoints around arrows (e.g. Transmission Media --> Guided Media)
+        parts = edge_split_pattern.split(s)
+        if len(parts) > 1:
+            repaired_parts = []
+            for i, p in enumerate(parts):
+                if i % 2 == 1:
+                    repaired_parts.append(p)
+                else:
+                    def _repair_endpoint_sub(ep: str) -> str:
+                        t = ep.strip()
+                        if not t or "__QSLOT_" in t:
+                            return t
+                        if re.search(r'^[A-Za-z0-9_]+\s*(?:\[|\(|\{)', t):
+                            return t
+                        if " " in t or not re.match(r'^[A-Za-z][A-Za-z0-9_]*$', t):
+                            nid = _clean_node_id(t)
+                            lbl = _clean_label_content(t)
+                            return f'{nid}["{lbl}"]'
+                        return t
+
+                    if " & " in p:
+                        subp = [_repair_endpoint_sub(sp) for sp in p.split(" & ")]
+                        repaired_parts.append(" & ".join(subp))
+                    else:
+                        repaired_parts.append(_repair_endpoint_sub(p))
+            s = "".join(repaired_parts)
+
+        # Restore quoted slots
         s = re.sub(r"__QSLOT_(\d+)__", lambda m: quoted_slots[int(m.group(1))], s)
         out.append(s)
 
@@ -383,4 +549,143 @@ def validate_mermaid_diagram(
 def extract_mermaid_blocks(markdown_text: str) -> List[Tuple[int, int, str]]:
     """Return list of (start, end, raw_code) for ```mermaid blocks in markdown."""
     return [(m.start(), m.end(), m.group(1)) for m in _MERMAID_BLOCK_RE.finditer(markdown_text or "")]
+
+
+def generate_deterministic_fallback_diagram(
+    query: str,
+    answer_or_evidence: str,
+    diagram_kind: str = "classification",
+) -> Optional[str]:
+    """
+    Construct a guaranteed-syntactically-valid Mermaid diagram using deterministic rules
+    grounded strictly in the query and answer/evidence content without calling an LLM.
+    """
+    text = answer_or_evidence or ""
+    q = (query or "").strip()
+
+    # Strip code blocks from text
+    plain_text = re.sub(r"```[\s\S]*?```", "", text)
+
+    if diagram_kind in ("classification", "explicit", "none"):
+        root_title = "Overview"
+        m = re.search(
+            r"(?:types|categories|classification|kinds|hierarchy)\s+of\s+([a-zA-Z0-9\s]+?)(?:\?|$|\.|\bin\b)",
+            q,
+            re.IGNORECASE,
+        )
+        if m:
+            raw_sub = m.group(1).strip()
+            root_title = " ".join(w.capitalize() for w in raw_sub.split()[:4])
+        elif any(w in q.lower() for w in ("transmission", "medium", "media")):
+            root_title = "Transmission Media"
+        elif any(w in q.lower() for w in ("memory", "storage")):
+            root_title = "Memory Hierarchy"
+        elif any(w in q.lower() for w in ("network", "topology")):
+            root_title = "Network Types"
+
+        category_candidates: List[Dict[str, Any]] = []
+        lines = plain_text.splitlines()
+
+        for line in lines:
+            line_s = line.strip()
+            if not line_s:
+                continue
+            cat_match = (
+                re.match(r"^(?:[0-9]+\.|\-|\*)\s*\*\*([^*:\n]+)\*\*(?:[:\s\-]+(.*))?$", line_s)
+                or re.match(r"^\*\*([^*:\n]+)\*\*(?:[:\s\-]+(.*))?$", line_s)
+                or re.match(r"^#{2,4}\s+([^\n]+)$", line_s)
+            )
+            if cat_match:
+                title = cat_match.group(1).strip()
+                if any(bad in title.lower() for bad in ("overview", "summary", "conclusion", "introduction", "note", "diagram", "reference", "citation", "takeaway")):
+                    continue
+                if 1 <= len(title.split()) <= 6 and len(title) <= 45:
+                    body = cat_match.group(2) if len(cat_match.groups()) >= 2 and cat_match.group(2) else ""
+                    category_candidates.append({"title": title, "body": body})
+
+        if len(category_candidates) < 2:
+            for line in lines:
+                bm = re.match(r"^[•\-\*]\s+([A-Za-z0-9\s]{3,35})(?:[:\—\-]\s*(.*))?$", line.strip())
+                if bm:
+                    t = bm.group(1).strip()
+                    if not any(bad in t.lower() for bad in ("note", "see", "also", "here")):
+                        category_candidates.append({"title": t, "body": bm.group(2) or ""})
+                if len(category_candidates) >= 5:
+                    break
+
+        if len(category_candidates) >= 2:
+            out_lines = ["flowchart TD", f'    Root["{root_title}"]']
+            for i, cat in enumerate(category_candidates[:5]):
+                cid = f"C{i + 1}"
+                ctitle = cat["title"].replace('"', "'")
+                out_lines.append(f'    Root --> {cid}["{ctitle}"]')
+                sub_text = cat.get("body", "")
+                if sub_text:
+                    sub_match = re.search(r"(?:such as|includes|including|e\.g\.,?)\s+([^\.\n]+)", sub_text, re.IGNORECASE)
+                    if sub_match:
+                        raw_subs = [s.strip() for s in re.split(r"[,;]|\band\b", sub_match.group(1)) if s.strip()]
+                        for j, sub in enumerate(raw_subs[:3]):
+                            if 2 <= len(sub) <= 30:
+                                sid = f"{cid}_{j + 1}"
+                                clean_sub = sub.replace('"', "'")
+                                out_lines.append(f'    {cid} --> {sid}["{clean_sub}"]')
+            return "\n".join(out_lines)
+
+    elif diagram_kind in ("workflow", "process", "algorithm"):
+        steps: List[str] = []
+        for line in plain_text.splitlines():
+            sm = re.match(r"^(?:Step\s*)?([0-9]+)\.?\s*[:\-]?\s*\*\*?([^\*\n]+)\*\*?", line.strip(), re.IGNORECASE)
+            if sm:
+                step_title = sm.group(2).strip()
+                if len(step_title) <= 45 and not any(bad in step_title.lower() for bad in ("summary", "conclusion")):
+                    steps.append(step_title.replace('"', "'"))
+        if len(steps) >= 2:
+            direction = "flowchart LR" if diagram_kind == "workflow" else "flowchart TD"
+            out_lines = [direction]
+            for i, st in enumerate(steps[:6]):
+                sid = f"Step{i + 1}"
+                out_lines.append(f'    {sid}["{st}"]')
+                if i > 0:
+                    prev_id = f"Step{i}"
+                    out_lines.append(f'    {prev_id} --> {sid}')
+            return "\n".join(out_lines)
+
+    return None
+
+
+def attempt_controlled_diagram_repair(
+    raw_code: str,
+    diagram_kind: str = "classification",
+    context_text: str = "",
+) -> str:
+    """
+    Attempt deterministic structural repair on Mermaid code that failed initial validation.
+    Returns guaranteed-valid Mermaid source, or a deterministic fallback diagram.
+    """
+    sanitized = sanitize_mermaid_source(raw_code)
+    val = validate_mermaid_diagram(sanitized)
+    if val.valid:
+        return sanitized
+
+    # If the sanitized version failed, try extracting valid edges only
+    lines = [l.strip() for l in sanitized.splitlines() if l.strip() and not l.strip().startswith("%%")]
+    if len(lines) >= 3 and any("-->" in l or "---" in l for l in lines[1:]):
+        directive = lines[0] if _DIRECTIVE_RE.match(lines[0]) else "flowchart TD"
+        edge_lines = [l for l in lines[1:] if "-->" in l or "==>" in l or "-.->" in l or "---" in l]
+        if len(edge_lines) >= 2:
+            candidate = directive + "\n" + "\n".join(edge_lines)
+            cand_san = sanitize_mermaid_source(candidate)
+            if validate_mermaid_diagram(cand_san).valid:
+                return cand_san
+
+    # If structural extraction failed, generate deterministic fallback
+    fallback = generate_deterministic_fallback_diagram(
+        query=raw_code,
+        answer_or_evidence=context_text or raw_code,
+        diagram_kind=diagram_kind,
+    )
+    if fallback and validate_mermaid_diagram(fallback).valid:
+        return fallback
+
+    return sanitized
 

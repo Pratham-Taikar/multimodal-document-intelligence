@@ -751,7 +751,17 @@ function sanitizeMermaidCode(raw) {
             continue;
         }
 
-        // Mask already-quoted substrings so inner brackets like color[v] aren't re-quoted
+        // 0. Convert single-quoted bracket labels into double quotes (e.g. A['txt'] -> A["txt"], A(['txt']) -> A(["txt"]))
+        l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*(\(\[|\(\(|\[|\{|\()\'([^\'\n\r]+)\'(\]\)|\)\)|\]|\}|\))/g, (m, id, ob, text, cb) => {
+            return `${cleanNodeId(id)}${ob}"${cleanLabelContent(text)}"${cb}`;
+        });
+
+        // 1. Convert edge labels with single quotes: -->|'label'| or -->|label| -> -->|"label"|
+        l = l.replace(/(-->|--|==>|-\.->)\s*\|\'?([^\'|\n\r]+)\'?\|\s*/g, (m, arrow, label) => {
+            return `${arrow}|"${cleanLabelContent(label)}"| `;
+        });
+
+        // 2. Mask already-quoted substrings so inner brackets like color[v] aren't re-quoted
         const qSlots = [];
         l = l.replace(/"[^"\n\r]*"/g, (qm) => {
             qSlots.push(qm);
@@ -763,35 +773,59 @@ function sanitizeMermaidCode(raw) {
         l = l.replace(/(?<![-=.])->(?![->])/g, ' --> ');
         l = l.replace(/;\s*$/, '');
 
-        // Sanitize edge labels: -->|'label'| or -->|label| -> -->|"label"|
-        l = l.replace(/(-->|--|==>|-\.->)\s*\|([^|\n\r]+)\|\s*/g, (m, arrow, label) => {
-            if (label.includes('__QSLOT_')) return `${arrow}|${label.trim()}| `;
-            return `${arrow}|"${cleanLabelContent(label)}"| `;
-        });
-
-        // Sanitize stadium nodes: Node(['text']) / Node([text]) -> Node(["text"])
+        // 3. Sanitize unquoted bracket nodes:
+        // Stadium nodes: Node([text]) -> Node(["text"])
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\(\[([^\]\n\r]+)\]\)/g, (m, id, text) => {
             if (text.includes('__QSLOT_')) return m;
             return `${cleanNodeId(id)}(["${cleanLabelContent(text)}"])`;
         });
 
-        // Sanitize circle nodes: Node(('text')) / Node((text)) -> Node(("text"))
+        // Circle nodes: Node((text)) -> Node(("text"))
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\(\(([^\)\n\r]+)\)\)/g, (m, id, text) => {
             if (text.includes('__QSLOT_')) return m;
             return `${cleanNodeId(id)}(("${cleanLabelContent(text)}"))`;
         });
 
-        // Sanitize square bracket nodes: Node['text'] / Node[text] -> Node["text"]
+        // Square bracket nodes: Node[text] -> Node["text"]
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\[([^\[\]\n\r]+)\]/g, (m, id, text) => {
             if (text.includes('__QSLOT_')) return m;
             return `${cleanNodeId(id)}["${cleanLabelContent(text)}"]`;
         });
 
-        // Sanitize curly decision nodes: Node{'text'} / Node{text} -> Node{"text"}
+        // Curly decision nodes: Node{text} -> Node{"text"}
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\{([^\{\}\n\r]+)\}/g, (m, id, text) => {
             if (text.includes('__QSLOT_')) return m;
             return `${cleanNodeId(id)}{"${cleanLabelContent(text)}"}`;
         });
+
+        // 4. Handle bare endpoints around arrows (e.g. Transmission Media --> Guided Media)
+        const edgeSplitRe = /(\s*(?:-->|==>|-\.->|---)(?:\s*\|[^|\n]*\|\s*)?\s*)/;
+        const parts = l.split(edgeSplitRe);
+        if (parts.length > 1) {
+            const repairedParts = [];
+            for (let pi = 0; pi < parts.length; pi++) {
+                if (pi % 2 === 1) {
+                    repairedParts.push(parts[pi]);
+                } else {
+                    const repairSub = (ep) => {
+                        const t = ep.trim();
+                        if (!t || t.includes('__QSLOT_') || /^[a-zA-Z0-9_\-]+\s*(?:\[|\(|\{)/.test(t)) return t;
+                        if (t.includes(' ') || !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(t)) {
+                            const nid = cleanNodeId(t);
+                            const lbl = cleanLabelContent(t);
+                            return `${nid}["${lbl}"]`;
+                        }
+                        return t;
+                    };
+                    if (parts[pi].includes(' & ')) {
+                        repairedParts.push(parts[pi].split(' & ').map(repairSub).join(' & '));
+                    } else {
+                        repairedParts.push(repairSub(parts[pi]));
+                    }
+                }
+            }
+            l = repairedParts.join('');
+        }
 
         l = l.replace(/__QSLOT_(\d+)__/g, (_, i) => qSlots[Number(i)]);
         sanitizedLines.push(l);
@@ -805,21 +839,103 @@ function sanitizeMermaidCode(raw) {
     return sanitizedLines.join('\n');
 }
 
-function renderMermaidErrorState(code, errorMsg) {
+function renderMermaidFallbackState(code, reason) {
     return `
-        <div class="w-full text-left p-3.5 rounded-xl bg-rose-950/30 border border-rose-500/30 text-xs space-y-2">
+        <div class="mermaid-diagram-fallback w-full text-left p-3.5 rounded-xl bg-slate-900/80 border border-slate-800 text-xs space-y-2">
             <div class="flex items-center justify-between gap-2">
-                <span class="font-semibold text-rose-300 flex items-center gap-1.5">
-                    <i class="fa-solid fa-triangle-exclamation"></i>
-                    Diagram could not be rendered (${escapeHtml(errorMsg || 'syntax validation error')})
+                <span class="font-medium text-slate-300 flex items-center gap-1.5">
+                    <i class="fa-solid fa-circle-info text-indigo-400"></i>
+                    An accurate diagram could not be generated for this explanation. You can still view the written answer.
                 </span>
-                <button type="button" data-action="toggle-mermaid-source" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-sans">
-                    Toggle Source
-                </button>
+                <div class="flex items-center gap-1.5">
+                    <button type="button" data-action="retry-mermaid" class="px-2.5 py-0.5 rounded bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 hover:text-white text-[11px] font-sans transition-colors flex items-center gap-1">
+                        <i class="fa-solid fa-rotate-right text-[10px]"></i>
+                        <span>Retry</span>
+                    </button>
+                    <button type="button" data-action="toggle-mermaid-source" class="px-2.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white text-[11px] font-sans transition-colors">
+                        Source
+                    </button>
+                </div>
             </div>
-            <pre class="mermaid-raw-source hidden p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 overflow-x-auto whitespace-pre">${escapeHtml(code)}</pre>
+            <pre class="mermaid-raw-source hidden p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-400 overflow-x-auto whitespace-pre">${escapeHtml(code)}</pre>
         </div>
     `;
+}
+
+function renderMermaidErrorState(code, errorMsg) {
+    return renderMermaidFallbackState(code, errorMsg);
+}
+
+function attemptClientMermaidRepair(code) {
+    if (!code) return null;
+    let repaired = code.trim();
+
+    if (!/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|gitGraph|mindmap)\b/i.test(repaired)) {
+        repaired = 'flowchart TD\n' + repaired;
+    }
+
+    const lines = repaired.split('\n');
+    const flattenedLines = [];
+    let hasSubgraphs = false;
+    for (const line of lines) {
+        const trimmed = line.trim();
+        if (/^subgraph\b/i.test(trimmed)) {
+            hasSubgraphs = true;
+            continue;
+        }
+        if (hasSubgraphs && trimmed.toLowerCase() === 'end') {
+            continue;
+        }
+        let l = trimmed
+            .replace(/==>\s*\|/g, '-->|')
+            .replace(/-\.->\s*\|/g, '-->|')
+            .replace(/\s*-\s*>\s*/g, ' --> ');
+        if (l) flattenedLines.push(l);
+    }
+
+    return flattenedLines.join('\n');
+}
+
+function generateClientDeterministicFallbackDiagram(contextText, rawCode) {
+    const text = (contextText || '') + '\n' + (rawCode || '');
+    if (!text.trim()) return null;
+
+    const categoryMatches = [];
+    const lines = text.split('\n');
+    for (const ln of lines) {
+        const trimmed = ln.trim();
+        const m = trimmed.match(/^(?:[0-9]+\.|\*|-)\s+\*?\*?([A-Za-z0-9][A-Za-z0-9\s\-_/]{2,40})(?:\*?\*?[:\-\u2013\u2014]|\s*\()/);
+        if (m) {
+            const label = m[1].trim().replace(/[*_"`]/g, '');
+            if (label.length >= 3 && label.length <= 40 && !categoryMatches.includes(label)) {
+                categoryMatches.push(label);
+            }
+        }
+    }
+
+    if (categoryMatches.length < 2 && rawCode) {
+        const labelMatches = rawCode.match(/\["([^"\n\r]{2,40})"\]|\[([^\[\]\n\r]{2,40})\]/g);
+        if (labelMatches) {
+            for (const lm of labelMatches) {
+                const clean = lm.replace(/[\[\]"]/g, '').trim();
+                if (clean.length >= 3 && clean.length <= 40 && !categoryMatches.includes(clean)) {
+                    categoryMatches.push(clean);
+                }
+            }
+        }
+    }
+
+    if (categoryMatches.length >= 2) {
+        const rootLabel = "Classification Overview";
+        const diagLines = ['flowchart TD', `  Root["${rootLabel}"]`];
+        categoryMatches.slice(0, 6).forEach((cat, idx) => {
+            const cid = `Cat_${idx + 1}`;
+            diagLines.push(`  Root --> ${cid}["${cat.replace(/"/g, "'")}"]`);
+        });
+        return diagLines.join('\n');
+    }
+
+    return null;
 }
 
 async function triggerMermaid() {
@@ -830,17 +946,23 @@ async function triggerMermaid() {
     for (const el of targets) {
         el.setAttribute('data-rendered', 'true');
         const rawCode = el.getAttribute('data-mermaid-code') || el.innerText;
-        const sanitized = sanitizeMermaidCode(rawCode);
-        const chartId = 'mermaid-chart-' + Date.now() + '-' + (idCounter++);
+        let codeToRender = sanitizeMermaidCode(rawCode);
+        let chartId = 'mermaid-chart-' + Date.now() + '-' + (idCounter++);
 
-        try {
+        const cleanupMermaidArtifacts = (id) => {
+            document.querySelectorAll(`[id*="${id}"], .error-icon, [id^="dmermaid"], .mermaid-syntax-error`).forEach(node => {
+                if (!el.contains(node)) {
+                    try { node.remove(); } catch (_) {}
+                }
+            });
+        };
+
+        const attemptRender = async (code, cid) => {
             if (typeof mermaid.parse === 'function') {
-                await mermaid.parse(sanitized);
+                await mermaid.parse(code);
             }
-
-            const result = await mermaid.render(chartId, sanitized);
+            const result = await mermaid.render(cid, code);
             const renderedSvg = result && result.svg ? result.svg : '';
-
             if (
                 !renderedSvg ||
                 renderedSvg.includes('Syntax error') ||
@@ -849,20 +971,80 @@ async function triggerMermaid() {
             ) {
                 throw new Error("Mermaid rendered syntax error graphic");
             }
+            return renderedSvg;
+        };
 
-            el.innerHTML = renderedSvg;
+        let rendered = false;
+
+        // Attempt 1: primary sanitized render
+        try {
+            const svg = await attemptRender(codeToRender, chartId);
+            cleanupMermaidArtifacts(chartId);
+            el.innerHTML = svg;
             el.classList.add('mermaid-success');
             const svgEl = el.querySelector('svg');
             if (svgEl) {
                 svgEl.style.maxWidth = '100%';
                 svgEl.style.height = 'auto';
             }
-        } catch (renderError) {
-            console.warn("Mermaid render failed:", renderError.message);
-            document.querySelectorAll(`[id*="${chartId}"], .error-icon, [id^="dmermaid"]`).forEach(node => {
-                if (!el.contains(node)) node.remove();
-            });
-            el.innerHTML = renderMermaidErrorState(sanitized, renderError.message);
+            rendered = true;
+        } catch (firstErr) {
+            console.warn("Mermaid primary render failed:", firstErr.message);
+            cleanupMermaidArtifacts(chartId);
+        }
+
+        // Attempt 2: controlled client repair
+        if (!rendered) {
+            const repairedCode = attemptClientMermaidRepair(codeToRender);
+            if (repairedCode && repairedCode !== codeToRender) {
+                chartId = 'mermaid-repair-' + Date.now() + '-' + (idCounter++);
+                try {
+                    const svg = await attemptRender(repairedCode, chartId);
+                    cleanupMermaidArtifacts(chartId);
+                    el.innerHTML = svg;
+                    el.classList.add('mermaid-success');
+                    const svgEl = el.querySelector('svg');
+                    if (svgEl) {
+                        svgEl.style.maxWidth = '100%';
+                        svgEl.style.height = 'auto';
+                    }
+                    rendered = true;
+                } catch (repairErr) {
+                    console.warn("Mermaid repair attempt failed:", repairErr.message);
+                    cleanupMermaidArtifacts(chartId);
+                }
+            }
+        }
+
+        // Attempt 3: deterministic fallback diagram from context
+        if (!rendered) {
+            const cardEl = el.closest('.mermaid-diagram-card') || el.closest('.message-card');
+            const contextText = cardEl ? cardEl.innerText : '';
+            const fallbackCode = generateClientDeterministicFallbackDiagram(contextText, rawCode);
+            if (fallbackCode) {
+                chartId = 'mermaid-fallback-' + Date.now() + '-' + (idCounter++);
+                try {
+                    const svg = await attemptRender(fallbackCode, chartId);
+                    cleanupMermaidArtifacts(chartId);
+                    el.innerHTML = svg;
+                    el.classList.add('mermaid-success');
+                    const svgEl = el.querySelector('svg');
+                    if (svgEl) {
+                        svgEl.style.maxWidth = '100%';
+                        svgEl.style.height = 'auto';
+                    }
+                    rendered = true;
+                } catch (fallbackErr) {
+                    console.warn("Mermaid deterministic fallback failed:", fallbackErr.message);
+                    cleanupMermaidArtifacts(chartId);
+                }
+            }
+        }
+
+        // Final graceful fallback: never show Mermaid's error SVG or large red panel
+        if (!rendered) {
+            cleanupMermaidArtifacts(chartId);
+            el.innerHTML = renderMermaidFallbackState(codeToRender, "Diagram synthesis could not be validated.");
         }
     }
 }
@@ -1181,8 +1363,19 @@ if (chatBox && !chatBox.dataset.actionsBound) {
         } else if (action === 'zoom-diagram') {
             openDiagramZoomModal(btn.closest('.mermaid-diagram-card'));
         } else if (action === 'toggle-mermaid-source') {
-            const pre = btn.closest('.mermaid-diagram-card')?.querySelector('.mermaid-raw-source');
+            const pre = btn.closest('.mermaid-diagram-card')?.querySelector('.mermaid-raw-source')
+                     || btn.closest('.mermaid-diagram-fallback')?.querySelector('.mermaid-raw-source')
+                     || btn.closest('.mermaid-target')?.querySelector('.mermaid-raw-source');
             if (pre) pre.classList.toggle('hidden');
+        } else if (action === 'retry-mermaid') {
+            const target = btn.closest('.mermaid-target')
+                        || btn.closest('.mermaid-diagram-fallback')?.closest('.mermaid-target')
+                        || btn.closest('.mermaid-diagram-card')?.querySelector('.mermaid-target');
+            if (target) {
+                target.removeAttribute('data-rendered');
+                target.innerHTML = `<div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Re-rendering diagram...</div>`;
+                triggerMermaid();
+            }
         }
     });
 }

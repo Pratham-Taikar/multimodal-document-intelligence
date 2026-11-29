@@ -17,6 +17,187 @@ const ASSIGNMENT_FILENAME_HINTS = ['assignment', 'homework', 'hw_', 'hw-', 'quiz
 const SYLLABUS_CONTENT_HINTS = ['syllabus', 'course objective', 'course outcome', 'prerequisites', 'textbook', 'reference book', 'evaluation scheme', 'credits'];
 const EXPLICIT_ARTIFACT_RE = /\b(assignment|homework|hw|lab|lecture|notes?|experiment|quiz|tutorial)\s*[#_-]?\s*(\d+)\b/i;
 
+const CLASSIFICATION_HINTS = [
+  "types of", "type of", "classification of", "categories of", "kinds of",
+  "hierarchy of", "taxonomies of", "taxonomy of", "classified into",
+  "divided into", "categorize", "categorized", "grouping of"
+];
+const ALGORITHM_HINTS = [
+  "algorithm workflow", "algorithm procedure", "step-by-step procedure",
+  "backtracking", "traversal algorithm", "sorting algorithm", "search algorithm",
+  "working of", "trace of", "bfs flowchart", "dfs flowchart", "pseudocode"
+];
+const ALGORITHM_TERMS = [
+  "algorithm", "bfs", "dfs", "dijkstra", "a* search", "backtracking", "quicksort", "mergesort"
+];
+const WORKFLOW_HINTS = [
+  "workflow", "process", "pipeline", "lifecycle", "stages of", "flow of",
+  "phases of", "phases and stages", "mechanism of", "data flow", "execution flow"
+];
+const ARCHITECTURE_HINTS = [
+  "architecture", "system design", "components of", "layer stack", "layers of",
+  "topology", "block diagram"
+];
+const DECISION_HINTS = [
+  "decision tree", "decision flow", "branching logic", "decision making"
+];
+const STATE_HINTS = [
+  "state machine", "state transition", "states and transitions", "fsm", "automaton"
+];
+const SEQUENCE_HINTS = [
+  "sequence diagram", "protocol flow", "handshake", "message exchange", "interaction sequence"
+];
+const EXPLICIT_DIAGRAM_HINTS = [
+  "flowchart", "diagram", "draw a", "draw ", "visualize", "show diagram", "diagrammatically",
+  "illustrate with a diagram", "with a diagram", "with a flowchart"
+];
+const NEGATIVE_DIAGRAM_HINTS = [
+  "definition of", "define ", "meaning of", "what is a ", "what is an ",
+  "what is the definition", "what is the concept", "who is", "who was", "when was", "when did",
+  "short summary", "brief summary", "give me a summary", "summarize", "prerequisites",
+  "reference books", "textbooks"
+];
+
+function classifyDiagramIntent(query) {
+  const q = String(query || '').toLowerCase().trim();
+
+  // 1. Explicit diagram request
+  if (EXPLICIT_DIAGRAM_HINTS.some(h => q.includes(h))) {
+    if (SEQUENCE_HINTS.some(h => q.includes(h))) return { requiresDiagram: true, diagramKind: 'sequence', directive: 'sequenceDiagram' };
+    if (STATE_HINTS.some(h => q.includes(h))) return { requiresDiagram: true, diagramKind: 'state_machine', directive: 'stateDiagram-v2' };
+    if (ARCHITECTURE_HINTS.some(h => q.includes(h))) return { requiresDiagram: true, diagramKind: 'architecture', directive: 'flowchart TD' };
+    if (ALGORITHM_TERMS.some(h => q.includes(h))) return { requiresDiagram: true, diagramKind: 'algorithm', directive: 'flowchart TD' };
+    if (WORKFLOW_HINTS.some(h => q.includes(h))) return { requiresDiagram: true, diagramKind: 'workflow', directive: 'flowchart LR' };
+    if (CLASSIFICATION_HINTS.some(h => q.includes(h))) return { requiresDiagram: true, diagramKind: 'classification', directive: 'flowchart TD' };
+    return { requiresDiagram: true, diagramKind: 'explicit', directive: 'flowchart TD' };
+  }
+
+  // 2. Pure definition or summary without classification request
+  const isPureDefOrSummary = NEGATIVE_DIAGRAM_HINTS.some(h => q.startsWith(h) || q.includes(` ${h} `) || q.includes(h));
+  if (isPureDefOrSummary && !CLASSIFICATION_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: false, diagramKind: 'none', directive: '' };
+  }
+
+  // 3. Semantic categories
+  if (CLASSIFICATION_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: true, diagramKind: 'classification', directive: 'flowchart TD' };
+  }
+  if (ALGORITHM_HINTS.some(h => q.includes(h)) || (ALGORITHM_TERMS.some(t => q.includes(t)) && ['working', 'steps', 'procedure', 'how', 'trace', 'execute'].some(w => q.includes(w)))) {
+    return { requiresDiagram: true, diagramKind: 'algorithm', directive: 'flowchart TD' };
+  }
+  if (ARCHITECTURE_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: true, diagramKind: 'architecture', directive: 'flowchart TD' };
+  }
+  if (WORKFLOW_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: true, diagramKind: 'workflow', directive: 'flowchart LR' };
+  }
+  if (DECISION_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: true, diagramKind: 'decision_tree', directive: 'flowchart TD' };
+  }
+  if (STATE_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: true, diagramKind: 'state_machine', directive: 'stateDiagram-v2' };
+  }
+  if (SEQUENCE_HINTS.some(h => q.includes(h))) {
+    return { requiresDiagram: true, diagramKind: 'sequence', directive: 'sequenceDiagram' };
+  }
+
+  return { requiresDiagram: false, diagramKind: 'none', directive: '' };
+}
+
+function generateDeterministicFallbackDiagram(query, answerText, diagramKind = 'classification') {
+  const text = String(answerText || '');
+  const q = String(query || '').trim();
+  const plainText = text.replace(/```[\s\S]*?```/g, '');
+
+  if (diagramKind === 'classification' || diagramKind === 'explicit' || diagramKind === 'none') {
+    let rootTitle = 'Classification';
+    const subMatch = q.match(/(?:types|categories|classification|kinds|hierarchy)\s+of\s+([a-zA-Z0-9\s]+?)(?:\?|$|\.|\bin\b)/i);
+    if (subMatch) {
+      rootTitle = subMatch[1].trim().split(/\s+/).slice(0, 4).map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
+    } else if (/transmission|medium|media/i.test(q)) {
+      rootTitle = 'Transmission Media';
+    } else if (/memory|storage/i.test(q)) {
+      rootTitle = 'Memory Hierarchy';
+    } else if (/network|topology/i.test(q)) {
+      rootTitle = 'Network Types';
+    }
+
+    const categories = [];
+    const lines = plainText.split('\n');
+    for (const line of lines) {
+      const s = line.trim();
+      if (!s) continue;
+      const m = s.match(/^(?:[0-9]+\.|\-|\*)\s*\*\*([^*:\n]+)\*\*(?:[:\s\-]+(.*))?$/)
+        || s.match(/^\*\*([^*:\n]+)\*\*(?:[:\s\-]+(.*))?$/)
+        || s.match(/^#{2,4}\s+([^\n]+)$/);
+      if (m) {
+        const title = m[1].trim();
+        if (/overview|summary|conclusion|introduction|note|diagram|reference|citation|takeaway/i.test(title)) continue;
+        if (title.split(/\s+/).length <= 6 && title.length <= 45) {
+          categories.push({ title, body: m[2] || '' });
+        }
+      }
+    }
+
+    if (categories.length < 2) {
+      for (const line of lines) {
+        const bm = line.trim().match(/^[•\-\*]\s+([A-Za-z0-9\s]{3,35})(?:[:\—\-]\s*(.*))?$/);
+        if (bm) {
+          const t = bm[1].trim();
+          if (!/note|see|also|here/i.test(t)) {
+            categories.push({ title: t, body: bm[2] || '' });
+          }
+        }
+        if (categories.length >= 5) break;
+      }
+    }
+
+    if (categories.length >= 2) {
+      const out = ['flowchart TD', `    Root["${rootTitle}"]`];
+      categories.slice(0, 5).forEach((cat, i) => {
+        const cid = `C${i + 1}`;
+        const ctitle = cat.title.replace(/"/g, "'");
+        out.push(`    Root --> ${cid}["${ctitle}"]`);
+        if (cat.body) {
+          const sm = cat.body.match(/(?:such as|includes|including|e\.g\.,?)\s+([^\.\n]+)/i);
+          if (sm) {
+            const subs = sm[1].split(/[,;]|\band\b/).map(x => x.trim()).filter(Boolean);
+            subs.slice(0, 3).forEach((sub, j) => {
+              if (sub.length >= 2 && sub.length <= 30) {
+                out.push(`    ${cid} --> ${cid}_${j + 1}["${sub.replace(/"/g, "'")}"]`);
+              }
+            });
+          }
+        }
+      });
+      return out.join('\n');
+    }
+  } else if (diagramKind === 'workflow' || diagramKind === 'process' || diagramKind === 'algorithm') {
+    const steps = [];
+    plainText.split('\n').forEach(line => {
+      const sm = line.trim().match(/^(?:Step\s*)?([0-9]+)\.?\s*[:\-]?\s*\*\*?([^\*\n]+)\*\*?/i);
+      if (sm) {
+        const title = sm[2].trim();
+        if (title.length <= 45 && !/summary|conclusion/i.test(title)) {
+          steps.push(title.replace(/"/g, "'"));
+        }
+      }
+    });
+    if (steps.length >= 2) {
+      const dir = diagramKind === 'workflow' ? 'flowchart LR' : 'flowchart TD';
+      const out = [dir];
+      steps.slice(0, 6).forEach((st, i) => {
+        const sid = `Step${i + 1}`;
+        out.push(`    ${sid}["${st}"]`);
+        if (i > 0) out.push(`    Step${i} --> ${sid}`);
+      });
+      return out.join('\n');
+    }
+  }
+
+  return null;
+}
+
 function tokenizeMeaningful(text) {
   const matches = String(text || '').toLowerCase().match(/[a-z0-9]{2,}/g) || [];
   return matches.filter(w => !STOP_WORDS.has(w));
@@ -246,7 +427,17 @@ function formatCleanAnswer(text) {
           continue;
         }
 
-        // Mask already double-quoted substrings
+        // 0. Convert single-quoted bracket labels into double quotes (e.g. A['txt'] -> A["txt"], A(['txt']) -> A(["txt"]))
+        l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*(\(\[|\(\(|\[|\{|\()\'([^\'\n\r]+)\'(\]\)|\)\)|\]|\}|\))/g, (m, id, ob, text, cb) => {
+          return `${cleanId(id)}${ob}"${cleanLabel(text)}"${cb}`;
+        });
+
+        // 1. Convert edge labels: -->|'label'| or -->|label| -> -->|"label"|
+        l = l.replace(/(-->|--|==>|-\.->)\s*\|\'?([^\'|\n\r]+)\'?\|\s*/g, (em, arrow, label) => {
+          return `${arrow}|"${cleanLabel(label)}"| `;
+        });
+
+        // 2. Mask already double-quoted substrings
         const qSlots = [];
         l = l.replace(/"[^"\n\r]*"/g, (qm) => {
           qSlots.push(qm);
@@ -258,35 +449,56 @@ function formatCleanAnswer(text) {
         l = l.replace(/(?<![-=.])->(?![->])/g, ' --> ');
         l = l.replace(/;\s*$/, '');
 
-        // Quote edge labels: -->|Label| or -->|'Label'| -> -->|"Label"|
-        l = l.replace(/(-->|--|==>|-\.->)\s*\|([^|\n\r]+)\|\s*/g, (em, arrow, label) => {
-          if (label.includes('__QSLOT_')) return `${arrow}|${label.trim()}| `;
-          return `${arrow}|"${cleanLabel(label)}"| `;
-        });
-
-        // Quote stadium nodes: A(['Packet']) or A([Packet]) -> A(["Packet"])
+        // 3. Handle unquoted bracket shapes:
+        // Stadium: A([text]) -> A(["text"])
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\(\[([^\]\n\r]+)\]\)/g, (sm, id, text) => {
           if (text.includes('__QSLOT_')) return sm;
           return `${cleanId(id)}(["${cleanLabel(text)}"])`;
         });
-
-        // Quote circle nodes: A(('Packet')) or A((Packet)) -> A(("Packet"))
+        // Circle: A((text)) -> A(("text"))
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\(\(([^\)\n\r]+)\)\)/g, (cm, id, text) => {
           if (text.includes('__QSLOT_')) return cm;
           return `${cleanId(id)}(("${cleanLabel(text)}"))`;
         });
-
-        // Quote square bracket nodes: A['Packet'] or A[Packet] -> A["Packet"]
+        // Square: A[text] -> A["text"]
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\[([^\[\]\n\r]+)\]/g, (bm, id, text) => {
           if (text.includes('__QSLOT_')) return bm;
           return `${cleanId(id)}["${cleanLabel(text)}"]`;
         });
-
-        // Quote curly decision nodes: A{'Is Valid?'} or A{Is Valid?} -> A{"Is Valid?"}
+        // Curly: A{text} -> A{"text"}
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*\{([^\{\}\n\r]+)\}/g, (dm, id, text) => {
           if (text.includes('__QSLOT_')) return dm;
           return `${cleanId(id)}{"${cleanLabel(text)}"}`;
         });
+
+        // 4. Handle bare endpoints around arrows (e.g. Transmission Media --> Guided Media)
+        const edgeSplitRe = /(\s*(?:-->|==>|-\.->|---)(?:\s*\|[^|\n]*\|\s*)?\s*)/;
+        const parts = l.split(edgeSplitRe);
+        if (parts.length > 1) {
+          const repairedParts = [];
+          for (let pi = 0; pi < parts.length; pi++) {
+            if (pi % 2 === 1) {
+              repairedParts.push(parts[pi]);
+            } else {
+              const repairSub = (ep) => {
+                const t = ep.trim();
+                if (!t || t.includes('__QSLOT_') || /^[a-zA-Z0-9_\-]+\s*(?:\[|\(|\{)/.test(t)) return t;
+                if (t.includes(' ') || !/^[a-zA-Z][a-zA-Z0-9_]*$/.test(t)) {
+                  const nid = cleanId(t);
+                  const lbl = cleanLabel(t);
+                  return `${nid}["${lbl}"]`;
+                }
+                return t;
+              };
+              if (parts[pi].includes(' & ')) {
+                repairedParts.push(parts[pi].split(' & ').map(repairSub).join(' & '));
+              } else {
+                repairedParts.push(repairSub(parts[pi]));
+              }
+            }
+          }
+          l = repairedParts.join('');
+        }
 
         l = l.replace(/__QSLOT_(\d+)__/g, (_, idx) => qSlots[Number(idx)]);
         sanitized.push(l);
@@ -311,11 +523,12 @@ function formatCleanAnswer(text) {
 }
 
 async function answerQuestion(subjectId, userId, conversation, subjectName) {
-  try {
-    // Get last user question for RAG search
-    const lastUserMsg = conversation.slice().reverse().find(msg => msg.role === "user");
-    const lastQuestion = lastUserMsg ? lastUserMsg.text : '';
+  // Get last user question for RAG search
+  const lastUserMsg = conversation.slice().reverse().find(msg => msg.role === "user");
+  const lastQuestion = lastUserMsg ? lastUserMsg.text : '';
+  const diagIntent = classifyDiagramIntent(lastQuestion);
 
+  try {
     // Retrieve relevant chunks from notes with document/syllabus scope resolution
     const retrievalMeta = { syllabusNotFound: false, isSyllabusQuery: false, availableFiles: [] };
     const relevantChunks = await retrieveRelevantChunks(subjectId, userId, lastQuestion, retrievalMeta);
@@ -350,6 +563,18 @@ async function answerQuestion(subjectId, userId, conversation, subjectName) {
       ? '\nSYLLABUS STRUCTURE RULE: Present the syllabus with a clear course title, followed by Module-wise / Unit-wise bold headings and bulleted topics strictly grounded in the syllabus notes.\n'
       : '';
 
+    let diagramRuleSection = '';
+    if (diagIntent.requiresDiagram) {
+      diagramRuleSection = `
+VISUAL FLOWCHART & PROCESS DIAGRAM RULES:
+- Synthesize a clean Mermaid flowchart block using \`\`\`mermaid ... \`\`\`
+- Start immediately with "${diagIntent.directive || 'flowchart TD'}" on line 1 inside the fence.
+- Use simple alphanumeric node identifiers: A, B, C, N1, N2, Root, Step1, Step2, Dec1.
+- CRITICAL: ALWAYS enclose node label text in double quotes inside brackets: A["Label Text"].
+- Never use single quotes inside brackets (e.g. NEVER Category['...']). Connect all nodes with zero orphans.
+- Keep labels clean and concise.`;
+    }
+
     // Build conversation-aware prompt with clean formatting & diagram rules
     let prompt = `You are AskMyNotes, an elite AI tutor providing visually appealing, structured, and strictly grounded answers.
 
@@ -362,17 +587,7 @@ FORMATTING & VISUAL PRESENTATION RULES:
    - DO NOT output messy raw hashtag symbols (avoid raw inline "###", "##"). Use clean bold headings like "**1. Topic Title**".
    - Mathematical formulas: write formulas in natural, clean notation (e.g. \`Bit Duration = 1 / Data Rate\`) or standard math. Avoid excessive nested LaTeX clutter like \\text{...}.
 ${extraStructureHint}
-VISUAL FLOWCHART & PROCESS DIAGRAM RULES:
-- When the user asks for a flowchart, workflow, process diagram, pipeline, or architecture visual:
-  * Synthesize a clean Mermaid flowchart block using \`\`\`mermaid ... \`\`\`
-  * Start immediately with "flowchart TD" (top-down) or "flowchart LR" (left-to-right) on line 1 inside the fence.
-  * NEVER include Markdown headings (#, ##, ###) or commentary inside the \`\`\`mermaid block.
-  * Use simple alphanumeric node identifiers: A, B, C, N1, N2, Step1, Step2, Dec1.
-  * CRITICAL: ALWAYS enclose node label text in double quotes inside brackets:
-    Correct: A["Data Packet (Header + Payload)"] --> B["Router: Next Hop Lookup"]
-    Wrong: Category['Search Techniques'] (NEVER use single quotes or dictionary indexing inside brackets)
-  * Include decision diamonds \`D{"Condition?"}\` with explicit branches (\`-->|Yes|\`, \`-->|No|\`) and loop-back / backtracking edges when modeling iterative or backtracking algorithms. Connect all nodes with zero orphans.
-  * Keep labels clean and concise.
+${diagramRuleSection}
 
 DIAGRAM GROUNDING RULES (STRICT):
 - ONLY include a diagram citation and analysis IF a concrete diagram, architecture diagram, flowchart, or figure is EXPLICITLY present and named in the provided document context.
@@ -411,7 +626,15 @@ CONVERSATION HISTORY:\n`;
       groqApiKey: userGroqApiKey,
       models: { gemini: process.env.GEMINI_MODEL || 'gemini-1.5-flash' }
     });
-    const answer = formatCleanAnswer(rawAnswer);
+    let answer = formatCleanAnswer(rawAnswer);
+
+    // If diagram was requested but model omitted it or emitted an invalid one, attach deterministic fallback
+    if (diagIntent.requiresDiagram && !answer.includes('```mermaid')) {
+      const fallbackDiag = generateDeterministicFallbackDiagram(lastQuestion, answer, diagIntent.diagramKind);
+      if (fallbackDiag) {
+        answer += `\n\n\`\`\`mermaid\n${fallbackDiag}\n\`\`\``;
+      }
+    }
 
     // Build citations and evidence
     const citations = relevantChunks.map(chunk => ({
@@ -435,6 +658,28 @@ CONVERSATION HISTORY:\n`;
 
   } catch (error) {
     console.error('Error in answerQuestion:', error);
+
+    // If relevant chunks exist, return evidence fallback rather than raw error
+    const chunks = await retrieveRelevantChunks(subjectId, userId, lastQuestion).catch(() => []);
+    if (chunks && chunks.length > 0) {
+      let fallbackText = `AI synthesis is currently unavailable, but the following grounded notes were retrieved:\n\n` +
+        chunks.slice(0, 3).map((chunk, i) => `- **[Source ${i + 1}]** (${chunk.originalName}): ${chunk.content.substring(0, 240)}`).join('\n\n');
+      
+      if (diagIntent.requiresDiagram) {
+        const detDiag = generateDeterministicFallbackDiagram(lastQuestion, fallbackText, diagIntent.diagramKind);
+        if (detDiag) {
+          fallbackText += `\n\n\`\`\`mermaid\n${detDiag}\n\`\`\``;
+        }
+      }
+
+      return {
+        answer: fallbackText,
+        confidence: 'Low',
+        citations: chunks.slice(0, 3).map(c => ({ filename: c.originalName, chunkIndex: (c.chunkIndex || 0) + 1, score: '0.500' })),
+        evidence: chunks.slice(0, 3).map(c => ({ text: c.content.substring(0, 200), source: c.originalName, chunk: (c.chunkIndex || 0) + 1 }))
+      };
+    }
+
     return {
       answer: `Error: ${error.message}`,
       confidence: 'Low',
@@ -449,4 +694,6 @@ module.exports = {
   calculateSimilarity,
   retrieveRelevantChunks,
   resolveScopedChunks,
+  classifyDiagramIntent,
+  generateDeterministicFallbackDiagram,
 };

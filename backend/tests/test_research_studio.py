@@ -227,3 +227,85 @@ async def test_auth_sync_resilience_and_invalid_upload_error_handling(
     assert bad_body_pdf.json()["processing_error"]
 
 
+def test_clean_extracted_text_normalizes_artifacts_and_hyphenation():
+    from app.services.research import clean_extracted_text
+
+    raw_sample = """
+    **** Abstract ****
+    Recent advance- 
+    ments in multi- modal document intelligence have demon-
+    strated high accu- racy.
+    ================
+    [OCR_PAGE_1]
+    Key results:
+    - Precision: 94.2%
+    - Recall: 91.8%
+    """
+    cleaned = clean_extracted_text(raw_sample)
+    assert "****" not in cleaned
+    assert "====" not in cleaned
+    assert "[OCR_PAGE_1]" not in cleaned
+    assert "advancements" in cleaned
+    assert "multimodal" in cleaned
+    assert "demonstrated" in cleaned
+    assert "accuracy" in cleaned
+    assert "- Precision: 94.2%" in cleaned
+
+
+def test_format_evidence_preserving_fallback_breakdown_sections():
+    from app.services.research import format_evidence_preserving_fallback
+    from app.models.entities import Document, DocumentEvidence, DocumentVersion
+
+    doc = Document(
+        id=uuid.uuid4(),
+        display_name="Attention Is All You Need",
+        original_filename="attention.pdf",
+    )
+    ver = DocumentVersion(
+        id=uuid.uuid4(),
+        document_id=doc.id,
+        version_number=1,
+    )
+    evs = [
+        DocumentEvidence(
+            id=uuid.uuid4(),
+            document_version_id=ver.id,
+            chunk_index=0,
+            page_number=1,
+            source_origin="native",
+            content="Abstract: The dominant sequence transduction models are based on recurrent neural networks.",
+        ),
+        DocumentEvidence(
+            id=uuid.uuid4(),
+            document_version_id=ver.id,
+            chunk_index=1,
+            page_number=2,
+            source_origin="native",
+            content="1. Introduction: Recurrent models typically factor computation along the symbol positions.",
+        ),
+        DocumentEvidence(
+            id=uuid.uuid4(),
+            document_version_id=ver.id,
+            chunk_index=2,
+            page_number=3,
+            source_origin="native",
+            content="2. Model Architecture: The Transformer follows this overall architecture using stacked self-attention.",
+        ),
+    ]
+
+    fallback = format_evidence_preserving_fallback(doc, ver, evs, "breakdown")
+    assert "AI-enhanced analysis is temporarily unavailable." in fallback
+    assert "### 1. Paper Overview" in fallback
+    assert "### 2. Abstract in Simple Terms" in fallback
+    assert "### 3. Research Problem and Motivation" in fallback
+    assert "### 4. Research Objectives / Hypotheses" in fallback
+    assert "### 5. Proposed Methodology" in fallback
+    assert "### 6. System Architecture" in fallback
+    assert "### 7. Experimental Setup and Benchmarks" in fallback
+    assert "### 8. Key Findings and Quantitative Results" in fallback
+    assert "### 9. Limitations and Threats to Validity" in fallback
+    assert "### 10. Key Takeaways" in fallback
+    assert "Not stated in the paper." in fallback
+    assert "[EV-1]" in fallback
+
+

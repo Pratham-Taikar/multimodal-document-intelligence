@@ -274,3 +274,63 @@ test("7. visualComponents.js renders Explainable AI citation block with grouped 
   assert.ok(html.includes("View Supporting Evidence & Citations (2)"));
 });
 
+test('8. ragService classifies diagram intent and generates deterministic fallback diagrams', () => {
+  const { classifyDiagramIntent, generateDeterministicFallbackDiagram } = require('../services/ragService');
+
+  // Classification query
+  const res1 = classifyDiagramIntent('Tell me about the types of medium');
+  assert.strictEqual(res1.requiresDiagram, true);
+  assert.strictEqual(res1.diagramKind, 'classification');
+
+  // Pure definition query (negative)
+  const res2 = classifyDiagramIntent('What is the definition of BFS?');
+  assert.strictEqual(res2.requiresDiagram, false);
+
+  // Pure summary query (negative)
+  const res3 = classifyDiagramIntent('Give me a short summary of this chapter');
+  assert.strictEqual(res3.requiresDiagram, false);
+
+  // Explicit algorithm query
+  const res4 = classifyDiagramIntent('Explain the working of BFS with a flowchart');
+  assert.strictEqual(res4.requiresDiagram, true);
+
+  // Deterministic fallback diagram generation
+  const answer = `
+Physical transmission media are generally categorized into:
+
+1. **Copper Media**: Includes twisted pair and coaxial cables.
+2. **Optical Fiber Media**: Transmits light pulses through glass strands.
+3. **Wireless Media**: Uses electromagnetic frequencies like radio waves.
+  `;
+  const diag = generateDeterministicFallbackDiagram('Tell me about the types of medium', answer, 'classification');
+  assert.ok(diag.includes('flowchart TD'));
+  assert.ok(diag.includes('Root["Transmission Media"]') || diag.includes('Root["Medium"]'));
+  assert.ok(diag.includes('C1["Copper Media"]'));
+  assert.ok(diag.includes('C2["Optical Fiber Media"]'));
+  assert.ok(diag.includes('C3["Wireless Media"]'));
+});
+
+test('9. ragService formatCleanAnswer repairs unquoted nodes with spaces in Mermaid blocks', () => {
+  const { answerQuestion } = require('../services/ragService');
+  // Require formatCleanAnswer via test evaluation or internal export
+  const rawWithUnquoted = `
+Here is the classification:
+
+\`\`\`mermaid
+flowchart TD
+  Transmission Media --> Guided Media
+  Transmission Media --> Unguided Media
+\`\`\`
+  `;
+  const fs = require('fs');
+  const ragCode = fs.readFileSync(path.join(__dirname, '../services/ragService.js'), 'utf8');
+  // Evaluate formatCleanAnswer
+  const m = ragCode.match(/function formatCleanAnswer[\s\S]*?\n\}/);
+  assert.ok(m);
+  const evalFn = new Function('text', m[0] + '\nreturn formatCleanAnswer(text);');
+  const formatted = evalFn(rawWithUnquoted);
+  assert.ok(formatted.includes('Transmission_Media["Transmission Media"]'));
+  assert.ok(formatted.includes('Guided_Media["Guided Media"]'));
+  assert.ok(formatted.includes('Unguided_Media["Unguided Media"]'));
+});
+

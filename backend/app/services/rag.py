@@ -10,7 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.logging import logger
 from app.services.ai_cascade import ai_cascade
 from app.services.diagrams import (
+    classify_diagram_intent,
     extract_mermaid_blocks,
+    generate_deterministic_fallback_diagram,
     sanitize_mermaid_source,
     select_recommended_diagram_type,
     validate_mermaid_diagram,
@@ -250,21 +252,17 @@ def _build_formatting_instructions(intent: QueryIntent, query: str) -> str:
             "  - Mark any unstated comparison detail as `Not stated in sources` rather than guessing.",
         ])
 
-    q_lower = (query or "").lower()
-    asks_for_mermaid = (
-        intent.intent_type == "diagram"
-        or any(w in q_lower for w in ("flowchart", "flow chart", "diagram", "architecture", "state machine", "sequence diagram"))
-    )
-    if asks_for_mermaid:
-        rec_type = select_recommended_diagram_type(query)
+    req_diag, diag_kind, rec_type = classify_diagram_intent(query)
+    if req_diag:
         sections.extend([
             "- SEMANTIC MERMAID DIAGRAM RULES:",
             f"  - Start a fenced ```mermaid code block with `{rec_type}` on the very first line.",
-            "  - CRITICAL: Use short alphanumeric node IDs (e.g., A, B, C, N1, N2, Step1, Step2, Dec1).",
+            "  - CRITICAL: Use short alphanumeric node IDs (e.g., A, B, C, N1, N2, Root, Step1, Step2, Dec1).",
             '  - ALWAYS quote every node label in double quotes: `A["Start Process"]`, `D{"Is Valid?"}`, `B(["Result"])`.',
             "  - NEVER use dictionary indexing or single quotes inside brackets (e.g. NEVER `Category['...']` or `['...']`).",
             "  - NEVER include Markdown headings (`#`, `##`, `###`) or bullet points inside the ```mermaid fence.",
             "  - Keep labels concise (2-6 words). Connect EVERY node cleanly with zero orphan nodes.",
+            "  - For classification questions, generate a clean hierarchical tree (e.g., Root --> C1[\"Category 1\"]).",
             "  - For algorithms or workflows, show true conditional branches (`-->|Yes|` / `-->|No|`) and loop-back / backtracking edges when applicable.",
             "  - Accompany the diagram with a concise bulleted explanation citing [EV-k].",
         ])
@@ -472,8 +470,28 @@ class GroundedRAGService:
                         model = retry_resp.model
                 except Exception as retry_exc:
                     logger.debug(f"Mermaid repair retry failed cleanly: {retry_exc}")
+
+                # If still invalid after retry, replace with deterministic fallback or clean explanation
+                _, remaining_errors = _normalize_or_validate_mermaid(raw_answer, query)
+                if remaining_errors:
+                    req_diag, diag_kind, _ = classify_diagram_intent(query)
+                    det_fallback = generate_deterministic_fallback_diagram(query, raw_answer, diag_kind)
+                    if det_fallback and validate_mermaid_diagram(det_fallback).valid:
+                        raw_answer = re.sub(r"```mermaid[\s\S]*?```", f"```mermaid\n{det_fallback}\n```", raw_answer)
+                    else:
+                        raw_answer = re.sub(
+                            r"```mermaid[\s\S]*?```",
+                            "> *An accurate diagram could not be generated for this explanation. You can still view the written answer.*",
+                            raw_answer,
+                        )
         except Exception as exc:
             logger.warning(f"AI cascade unavailable during RAG synthesis, returning grounded excerpt fallback: {exc}")
+            req_diag, diag_kind, _ = classify_diagram_intent(query)
+            det_fallback = None
+            if req_diag and retrieved:
+                grounded_sample = "\n".join(ev.content for ev in retrieved[:4])
+                det_fallback = generate_deterministic_fallback_diagram(query, grounded_sample, diag_kind)
+
             # Graceful evidence-only fallback when no AI key / Ollama is reachable
             raw_answer = (
                 "AI synthesis is currently unavailable, but the following grounded evidence was retrieved from your documents:\n\n"
@@ -484,6 +502,9 @@ class GroundedRAGService:
                     for i, ev in enumerate(retrieved[:3])
                 )
             )
+            if det_fallback and validate_mermaid_diagram(det_fallback).valid:
+                raw_answer += f"\n\n```mermaid\n{det_fallback}\n```"
+
             provider = "evidence_fallback"
             model = "retrieval_only"
 
