@@ -4,6 +4,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Set
 
+from app.core.sanitizer import sanitize_null_bytes, sanitize_text
+
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n{2,}")
@@ -23,6 +25,20 @@ class ExtractedElement:
     visual_asset_ref: Optional[str] = None
     parser_metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.content:
+            self.content = sanitize_text(self.content)
+        if self.element_id:
+            self.element_id = sanitize_text(self.element_id)
+        if self.element_type:
+            self.element_type = sanitize_text(self.element_type)
+        if self.source_origin:
+            self.source_origin = sanitize_text(self.source_origin)
+        if self.parser_metadata:
+            self.parser_metadata = sanitize_null_bytes(self.parser_metadata)
+        if self.bounding_box:
+            self.bounding_box = sanitize_null_bytes(self.bounding_box)
+
 
 @dataclass
 class EvidenceChunk:
@@ -38,6 +54,20 @@ class EvidenceChunk:
     bounding_box: Optional[Dict[str, Any]] = None
     visual_asset_ref: Optional[str] = None
     parser_metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.content:
+            self.content = sanitize_text(self.content)
+        if self.element_id:
+            self.element_id = sanitize_text(self.element_id)
+        if self.element_type:
+            self.element_type = sanitize_text(self.element_type)
+        if self.source_origin:
+            self.source_origin = sanitize_text(self.source_origin)
+        if self.parser_metadata:
+            self.parser_metadata = sanitize_null_bytes(self.parser_metadata)
+        if self.bounding_box:
+            self.bounding_box = sanitize_null_bytes(self.bounding_box)
 
 
 def normalize_for_dedup(text: str) -> str:

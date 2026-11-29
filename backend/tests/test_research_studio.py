@@ -295,17 +295,108 @@ def test_format_evidence_preserving_fallback_breakdown_sections():
 
     fallback = format_evidence_preserving_fallback(doc, ver, evs, "breakdown")
     assert "AI-enhanced analysis is temporarily unavailable." in fallback
-    assert "### 1. Paper Overview" in fallback
-    assert "### 2. Abstract in Simple Terms" in fallback
-    assert "### 3. Research Problem and Motivation" in fallback
-    assert "### 4. Research Objectives / Hypotheses" in fallback
-    assert "### 5. Proposed Methodology" in fallback
-    assert "### 6. System Architecture" in fallback
-    assert "### 7. Experimental Setup and Benchmarks" in fallback
-    assert "### 8. Key Findings and Quantitative Results" in fallback
-    assert "### 9. Limitations and Threats to Validity" in fallback
-    assert "### 10. Key Takeaways" in fallback
-    assert "Not stated in the paper." in fallback
+    assert "### 1. Paper Overview & Metadata" in fallback
+    assert "### 2. Research Problem & Motivation" in fallback
+    assert "### 3. Objectives & Scope" in fallback
+    assert "### 4. Proposed Solution" in fallback
+    assert "### 5. Main Techniques & Models" in fallback
+    assert "### 6. Key Results & Important Contributions" in fallback
+    assert "### 7. Key Conclusions & Practical Takeaways" in fallback
     assert "[EV-1]" in fallback
+
+
+def test_format_evidence_preserving_fallback_all_modes():
+    from app.services.research import format_evidence_preserving_fallback
+    from app.models.entities import Document, DocumentEvidence, DocumentVersion
+
+    doc = Document(
+        id=uuid.uuid4(),
+        display_name="Attention Is All You Need",
+        original_filename="attention.pdf",
+    )
+    ver = DocumentVersion(
+        id=uuid.uuid4(),
+        document_id=doc.id,
+        version_number=1,
+    )
+    evs = [
+        DocumentEvidence(
+            id=uuid.uuid4(),
+            document_version_id=ver.id,
+            chunk_index=0,
+            page_number=1,
+            source_origin="native",
+            content="Abstract: Attention mechanisms have become an integral part of sequence modeling.",
+        )
+    ]
+
+    # Methodology
+    m_fb = format_evidence_preserving_fallback(doc, ver, evs, "methodology")
+    assert "### 1. Research Approach & Experimental Design" in m_fb
+    assert "### 2. Dataset & Data Sources" in m_fb
+    assert "### 6. System Architecture & Workflow Pipeline" in m_fb
+    assert "### 9. Architecture Pipeline Diagram" in m_fb
+
+    # Critique
+    c_fb = format_evidence_preserving_fallback(doc, ver, evs, "critique")
+    assert "### 1. Strengths" in c_fb
+    assert "Author-Acknowledged Limitations" in c_fb
+    assert "Potential Methodological Weaknesses" in c_fb
+    assert "### 3. Critical Evaluation" in c_fb
+    assert "### 5. Reviewer Recommendation & Rationale" in c_fb
+
+    # Citations
+    cit_fb = format_evidence_preserving_fallback(doc, ver, evs, "citations")
+    assert "### 1. Formatted Academic Citations" in cit_fb
+    assert "IEEE Style (Default)" in cit_fb
+    assert "```bibtex" in cit_fb
+    assert "@misc{" in cit_fb
+    assert "### 3. Metadata Verification & Completeness" in cit_fb
+
+
+def test_select_feature_evidence_and_normalization():
+    from app.services.research import select_feature_evidence, validate_and_normalize_research_output
+    from app.models.entities import Document, DocumentEvidence
+
+    doc = Document(
+        id=uuid.uuid4(),
+        display_name="BERT: Pre-training of Deep Bidirectional Transformers",
+        original_filename="bert.pdf",
+    )
+
+    # 25 mock evidences with varying content
+    evs = []
+    for i in range(25):
+        kw = "architecture algorithm pipeline training loss" if i in [5, 12, 18] else "text passage"
+        evs.append(
+            DocumentEvidence(
+                id=uuid.uuid4(),
+                document_version_id=uuid.uuid4(),
+                chunk_index=i,
+                page_number=(i // 2) + 1,
+                source_origin="native",
+                content=f"Chunk {i} content: {kw} details here.",
+            )
+        )
+
+    # Methodology evidence selection prioritizes chunks with method keywords
+    method_evs = select_feature_evidence(evs, "methodology")
+    method_indices = [e.chunk_index for e in method_evs]
+    assert 5 in method_indices
+    assert 12 in method_indices
+    assert 18 in method_indices
+
+    # Normalization tests
+    raw_citations = "### 1. Formatted Academic Citations\nSome text"
+    normalized_cit = validate_and_normalize_research_output(raw_citations, "citations", doc)
+    assert "```bibtex" in normalized_cit
+    assert "@misc{" in normalized_cit
+
+    # Mermaid sanitization in normalization
+    raw_mermaid = "```mermaid\nflowchart TD\nA[Start] - --> B[End]\n```"
+    normalized_mermaid = validate_and_normalize_research_output(raw_mermaid, "methodology", doc)
+    assert "- -->" not in normalized_mermaid
+    assert "-->" in normalized_mermaid
+
 
 

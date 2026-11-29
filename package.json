@@ -5,6 +5,7 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
+    "build:css": "npx @tailwindcss/cli -i ./public/input.css -o ./public/output.css --minify",
     "tailwind": "npx @tailwindcss/cli -i ./public/input.css -o ./public/output.css --watch",
     "test": "node --test tests/*.test.js"
   },

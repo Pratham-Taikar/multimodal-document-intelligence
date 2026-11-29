@@ -230,3 +230,28 @@ def test_attempt_controlled_diagram_repair_unquoted_nodes():
     assert res.node_count >= 4
 
 
+def test_sanitize_normalizes_malformed_connectors_and_unmatched_parens():
+    malformed = """flowchart TD
+    A["Physical Media [Layer 1]"] - --> B["Copper Media {UTP}"]
+    B - -> C["Variable Length)"]
+    C ---> D["Addressing (Standard)"]
+    D --> E["Option A) Guided"]
+    E --> F["Port: 8080"]
+    F --> G["café: 100% 🚀"]
+    """
+    sanitized = sanitize_mermaid_source(malformed)
+    assert "- -->" not in sanitized
+    assert "- ->" not in sanitized
+    assert "-->" in sanitized
+    assert 'A["Physical Media [Layer 1]"]' in sanitized
+    assert 'B["Copper Media {UTP}"]' in sanitized
+    assert 'C["Variable Length"]' in sanitized
+    assert 'D["Addressing (Standard)"]' in sanitized
+    assert 'E["Option A) Guided"]' in sanitized
+    assert 'F["Port: 8080"]' in sanitized
+    assert 'G["café: 100% 🚀"]' in sanitized
+
+    res = validate_mermaid_diagram(sanitized)
+    assert res.valid is True
+
+

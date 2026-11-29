@@ -9,6 +9,7 @@ from typing import Any, Dict, List, Optional
 from PIL import Image
 
 from app.core.logging import logger
+from app.core.sanitizer import sanitize_text
 
 
 @dataclass
@@ -78,7 +79,7 @@ class RapidOCRAdapter:
         for item in raw_results:
             if not item or len(item) < 3:
                 continue
-            polygon, text, conf_raw = item[0], str(item[1] or "").strip(), item[2]
+            polygon, text, conf_raw = item[0], sanitize_text(str(item[1] or "").strip()), item[2]
             if not text:
                 continue
             try:

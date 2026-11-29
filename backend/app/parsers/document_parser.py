@@ -11,6 +11,7 @@ from docx import Document as DocxDocument
 from pptx import Presentation
 
 from app.core.logging import logger
+from app.core.sanitizer import sanitize_null_bytes, sanitize_text
 from app.parsers.chunker import (
     EvidenceChunk,
     ExtractedElement,
@@ -42,6 +43,22 @@ class ExtractedVisualAsset:
     ocr_text: Optional[str] = None
     asset_metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        if self.ref_id:
+            self.ref_id = sanitize_text(self.ref_id)
+        if self.asset_type:
+            self.asset_type = sanitize_text(self.asset_type)
+        if self.mime_type:
+            self.mime_type = sanitize_text(self.mime_type)
+        if self.caption:
+            self.caption = sanitize_text(self.caption)
+        if self.ocr_text:
+            self.ocr_text = sanitize_text(self.ocr_text)
+        if self.asset_metadata:
+            self.asset_metadata = sanitize_null_bytes(self.asset_metadata)
+        if self.bounding_box:
+            self.bounding_box = sanitize_null_bytes(self.bounding_box)
+
 
 @dataclass
 class ParsedDocumentResult:
@@ -51,6 +68,10 @@ class ParsedDocumentResult:
     chunks: List[EvidenceChunk]
     visual_assets: List[ExtractedVisualAsset]
     extraction_metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.extraction_metadata:
+            self.extraction_metadata = sanitize_null_bytes(self.extraction_metadata)
 
 
 def _format_table_markdown(rows: List[List[Any]]) -> str:

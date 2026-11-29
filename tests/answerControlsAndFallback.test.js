@@ -334,3 +334,143 @@ flowchart TD
   assert.ok(formatted.includes('Unguided_Media["Unguided Media"]'));
 });
 
+test('10. chat.js and ragService normalize malformed - --> connectors and unmatched parens in node labels', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const vm = require('vm');
+
+  const chatSource = fs.readFileSync(path.join(__dirname, '../public/js/chat.js'), 'utf8');
+  const sandbox = {
+    window: { innerWidth: 1280, addEventListener: () => {} },
+    document: { body: { dataset: {} }, getElementById: () => null, addEventListener: () => {}, querySelectorAll: () => [] },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    navigator: {},
+    Set,
+    Map,
+    Array,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    setTimeout,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(chatSource, sandbox);
+
+  // 1. Repair malformed - --> connectors and unmatched parens while preserving valid brackets, Unicode, and enumeration parens
+  const broken1 = `flowchart TD
+  A["Physical Media [Layer 1]"] - --> B["Copper Media {UTP}"]
+  B - -> C["Variable Length)"]
+  C --> D["IPv4 (32-bit)"]
+  D --> E["Option A) Wireless"]
+  E --> F["Port: 8080"]
+  F --> G["café: 100% 🚀"]`;
+  const sanitized1 = sandbox.sanitizeMermaidCode(broken1);
+  assert.ok(!sanitized1.includes('- -->'), 'Should not contain - -->');
+  assert.ok(!sanitized1.includes('- ->'), 'Should not contain - ->');
+  assert.ok(sanitized1.includes('-->'), 'Should contain standard -->');
+  assert.ok(sanitized1.includes('A["Physical Media [Layer 1]"]'), 'Preserves brackets inside label');
+  assert.ok(sanitized1.includes('B["Copper Media {UTP}"]'), 'Preserves braces inside label');
+  assert.ok(sanitized1.includes('C["Variable Length"]'), 'Cleans orphan unmatched paren');
+  assert.ok(sanitized1.includes('D["IPv4 (32-bit)"]'), 'Preserves balanced parens');
+  assert.ok(sanitized1.includes('E["Option A) Wireless"]'), 'Preserves enumeration marker paren');
+  assert.ok(sanitized1.includes('F["Port: 8080"]'), 'Preserves colon inside label');
+  assert.ok(sanitized1.includes('G["café: 100% 🚀"]'), 'Preserves Unicode and emojis');
+
+  // 2. attemptClientMermaidRepair must never introduce - -->
+  const validFlow = `flowchart TD\n  Root["Start"] --> Next["End"]`;
+  const repaired = sandbox.attemptClientMermaidRepair(validFlow);
+  assert.ok(!repaired.includes('- -->'), 'Repair should never turn --> into - -->');
+  assert.ok(repaired.includes('-->'), 'Repair preserves standard -->');
+
+  // 3. Fallback diagram is always valid and does not reuse broken connectors
+  const fallback = sandbox.generateClientDeterministicFallbackDiagram(
+    'Explanation of transmission media and copper vs wireless',
+    broken1
+  );
+  assert.ok(fallback.startsWith('flowchart TD'));
+  assert.ok(!fallback.includes('- -->'));
+  assert.ok(fallback.includes('Root["'));
+
+  // 4. ragService formatCleanAnswer preserves brackets, braces, colons, Unicode
+  const rawRagMermaid = `\`\`\`mermaid
+flowchart TD
+  A["Layer [L1]"] - --> B["Media {UTP}"]
+  B --> C["Option A) Guided"]
+\`\`\``;
+  const ragSource = fs.readFileSync(path.join(__dirname, '../services/ragService.js'), 'utf8');
+  const ragMatch = ragSource.match(/function formatCleanAnswer[\s\S]*?\n\}/);
+  assert.ok(ragMatch);
+  const ragFn = new Function('text', ragMatch[0] + '\nreturn formatCleanAnswer(text);');
+  const ragFormatted = ragFn(rawRagMermaid);
+  assert.ok(!ragFormatted.includes('- -->'));
+  assert.ok(ragFormatted.includes('A["Layer [L1]"]'));
+  assert.ok(ragFormatted.includes('B["Media {UTP}"]'));
+  assert.ok(ragFormatted.includes('C["Option A) Guided"]'));
+});
+
+test('11. isMermaidErrorSvg correctly detects error SVGs and preserves valid diagram SVGs containing style rules', () => {
+  const fs = require('fs');
+  const path = require('path');
+  const vm = require('vm');
+
+  const chatSource = fs.readFileSync(path.join(__dirname, '../public/js/chat.js'), 'utf8');
+  const sandbox = {
+    window: { innerWidth: 1280, addEventListener: () => {} },
+    document: { body: { dataset: {} }, getElementById: () => null, addEventListener: () => {}, querySelectorAll: () => [] },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    navigator: {},
+    Set,
+    Map,
+    Array,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    setTimeout,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(chatSource, sandbox);
+
+  const isMermaidErrorSvg = sandbox.window.isMermaidErrorSvg;
+  assert.equal(typeof isMermaidErrorSvg, 'function');
+
+  // 1. Rejects invalid / error SVGs
+  assert.equal(isMermaidErrorSvg(''), true);
+  assert.equal(isMermaidErrorSvg(null), true);
+  assert.equal(isMermaidErrorSvg('<div>not an svg</div>'), true);
+  assert.equal(isMermaidErrorSvg('<svg aria-roledescription="error"><path class="error-icon"/></svg>'), true);
+  assert.equal(isMermaidErrorSvg('<svg><text class="error-text">Syntax error in text</text></svg>'), true);
+  assert.equal(isMermaidErrorSvg('<svg><path class="error-icon" d="M0,0"/></svg>'), true);
+
+  // 2. Accepts valid SVGs containing .error-icon inside <style>
+  const validSvgWithStyle = `<svg id="mermaid-chart-123" width="100%" aria-roledescription="flowchart-v2">
+    <style>#mermaid-chart-123 .error-icon{fill:#a44141;} #mermaid-chart-123 .error-text{fill:#ddd;}</style>
+    <g class="nodes"><g class="node"><rect width="100" height="40"/><text>Transmission Media</text></g></g>
+  </svg>`;
+  assert.equal(isMermaidErrorSvg(validSvgWithStyle), false, 'Must accept valid SVG even though it has .error-icon in <style>');
+});
+
+test('12. header.ejs does not hide Mermaid layout containers via [id^="dmermaid"] and chat.js uses collision-free chart IDs', () => {
+  const fs = require('fs');
+  const path = require('path');
+
+  const headerContent = fs.readFileSync(path.join(__dirname, '../views/partials/header.ejs'), 'utf8');
+  assert.equal(headerContent.includes('[id^="dmermaid"]'), false, 'header.ejs must not contain [id^="dmermaid"] selector which breaks Mermaid layout measurements');
+
+  const chatSource = fs.readFileSync(path.join(__dirname, '../public/js/chat.js'), 'utf8');
+  assert.equal(chatSource.includes("'chat-diagram-'"), true, 'chat.js must use collision-free chart ID prefix');
+});
+
+
+

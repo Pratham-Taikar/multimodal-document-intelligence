@@ -7,8 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_current_user, get_db, get_request_ai_keys
+from app.core.logging import logger
+from app.core.sanitizer import sanitize_text
 from app.ingestion.pipeline import create_document_with_upload, process_document_version
-from app.models.entities import User, VisualAsset
+from app.models.entities import Document, DocumentVersion, User, VisualAsset
 from app.schemas.domain import (
     DocumentCreate,
     DocumentRead,
@@ -54,13 +56,29 @@ async def upload_subject_document(
             groq_api_key=ai_keys.get("groq_api_key"),
         )
     else:
-        await process_document_version(
-            version.id,
-            session=session,
-            gemini_api_key=ai_keys.get("gemini_api_key"),
-            groq_api_key=ai_keys.get("groq_api_key"),
-        )
-        await session.commit()
+        try:
+            await process_document_version(
+                version.id,
+                session=session,
+                gemini_api_key=ai_keys.get("gemini_api_key"),
+                groq_api_key=ai_keys.get("groq_api_key"),
+            )
+            await session.commit()
+        except Exception as proc_err:
+            logger.error(f"Synchronous processing error for document {doc.id}: {proc_err}")
+            await session.rollback()
+            try:
+                version = await session.get(DocumentVersion, version.id)
+                doc = await session.get(Document, doc.id)
+                if version:
+                    version.processing_status = "failed"
+                    version.processing_error = sanitize_text(str(proc_err))
+                if doc:
+                    doc.processing_status = "failed"
+                    doc.processing_error = sanitize_text(str(proc_err))
+                await session.commit()
+            except Exception:
+                await session.rollback()
 
     return await DocumentPersistenceService.get_document(
         session=session,

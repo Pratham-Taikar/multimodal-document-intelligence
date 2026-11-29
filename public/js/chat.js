@@ -674,7 +674,21 @@ function sanitizeMermaidCode(raw) {
         if ((s.startsWith("'") && s.endsWith("'") && s.length >= 2) || (s.startsWith('"') && s.endsWith('"') && s.length >= 2)) {
             s = s.slice(1, -1).trim();
         }
-        return s.replace(/"/g, "'");
+        s = s.replace(/"/g, "'");
+        s = s.replace(/[\r\n]+/g, ' ');
+        // Balance unmatched parentheses inside node labels (e.g. "Variable Length)" -> "Variable Length")
+        // Preserve enumeration markers like "Option A)", "1)", "Step 2)"
+        const openP = (s.match(/\(/g) || []).length;
+        const closeP = (s.match(/\)/g) || []).length;
+        const isEnumeration = /^(?:(?:Option|Step|Item|Case)\s+)?[A-Za-z0-9]\)\s*/i.test(s);
+        if (closeP > openP && !isEnumeration) {
+            let diff = closeP - openP;
+            s = s.replace(/\)/g, (m) => (diff-- > 0 ? '' : m));
+        } else if (openP > closeP) {
+            let diff = openP - closeP;
+            s = s.replace(/\(/g, (m) => (diff-- > 0 ? '' : m));
+        }
+        return s.trim();
     };
 
     const cleanNodeId = (rawId) => {
@@ -752,8 +766,10 @@ function sanitizeMermaidCode(raw) {
         }
 
         // 0. Convert single-quoted bracket labels into double quotes (e.g. A['txt'] -> A["txt"], A(['txt']) -> A(["txt"]))
+        const pairMap = { '[': ']', '(': ')', '{': '}', '([': '])', '((': '))' };
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*(\(\[|\(\(|\[|\{|\()\'([^\'\n\r]+)\'(\]\)|\)\)|\]|\}|\))/g, (m, id, ob, text, cb) => {
-            return `${cleanNodeId(id)}${ob}"${cleanLabelContent(text)}"${cb}`;
+            const expectedCb = pairMap[ob] || cb;
+            return `${cleanNodeId(id)}${ob}"${cleanLabelContent(text)}"${expectedCb}`;
         });
 
         // 1. Convert edge labels with single quotes: -->|'label'| or -->|label| -> -->|"label"|
@@ -761,15 +777,19 @@ function sanitizeMermaidCode(raw) {
             return `${arrow}|"${cleanLabelContent(label)}"| `;
         });
 
-        // 2. Mask already-quoted substrings so inner brackets like color[v] aren't re-quoted
+        // 2. Mask already-quoted substrings so inner brackets like color[v] aren't re-quoted, while cleaning internal labels
         const qSlots = [];
-        l = l.replace(/"[^"\n\r]*"/g, (qm) => {
-            qSlots.push(qm);
+        l = l.replace(/"([^"\n\r]*)"/g, (qm, inner) => {
+            qSlots.push(`"${cleanLabelContent(inner)}"`);
             return `__QSLOT_${qSlots.length - 1}__`;
         });
 
-        // Normalize unicode and lone arrows without mangling -->, ==>, -.->
+        // Normalize unicode and malformed multi-dash arrows without mangling -->, ==>, -.->
         l = l.replace(/\s*→\s*/g, ' --> ');
+        // Normalize broken/spaced connectors like - -->, - ->, -- >, --->, ----> into standard -->
+        l = l.replace(/-\s*-(?:\s*-)*>/g, ' --> ');
+        l = l.replace(/-\s*-->/g, ' --> ');
+        l = l.replace(/--+>/g, ' --> ');
         l = l.replace(/(?<![-=.])->(?![->])/g, ' --> ');
         l = l.replace(/;\s*$/, '');
 
@@ -886,10 +906,14 @@ function attemptClientMermaidRepair(code) {
         if (hasSubgraphs && trimmed.toLowerCase() === 'end') {
             continue;
         }
+        // Normalize broken/spaced connectors cleanly without ever generating - -->
         let l = trimmed
             .replace(/==>\s*\|/g, '-->|')
             .replace(/-\.->\s*\|/g, '-->|')
-            .replace(/\s*-\s*>\s*/g, ' --> ');
+            .replace(/-\s*-(?:\s*-)*>/g, '-->')
+            .replace(/-\s*-->/g, '-->')
+            .replace(/--+>/g, '-->')
+            .replace(/(?<![-=.])->(?![->])/g, '-->');
         if (l) flattenedLines.push(l);
     }
 
@@ -898,7 +922,15 @@ function attemptClientMermaidRepair(code) {
 
 function generateClientDeterministicFallbackDiagram(contextText, rawCode) {
     const text = (contextText || '') + '\n' + (rawCode || '');
-    if (!text.trim()) return null;
+    if (!text.trim()) {
+        return 'flowchart TD\n  Root["Overview"] --> Concepts["Key Concepts"]\n  Root --> Details["Detailed Analysis"]';
+    }
+
+    const cleanLabel = (str) => {
+        let s = String(str || '').trim().replace(/[*_"`]/g, '');
+        s = s.replace(/[\[\]{}()]/g, '').trim();
+        return s.slice(0, 45);
+    };
 
     const categoryMatches = [];
     const lines = text.split('\n');
@@ -906,8 +938,8 @@ function generateClientDeterministicFallbackDiagram(contextText, rawCode) {
         const trimmed = ln.trim();
         const m = trimmed.match(/^(?:[0-9]+\.|\*|-)\s+\*?\*?([A-Za-z0-9][A-Za-z0-9\s\-_/]{2,40})(?:\*?\*?[:\-\u2013\u2014]|\s*\()/);
         if (m) {
-            const label = m[1].trim().replace(/[*_"`]/g, '');
-            if (label.length >= 3 && label.length <= 40 && !categoryMatches.includes(label)) {
+            const label = cleanLabel(m[1]);
+            if (label.length >= 3 && !categoryMatches.includes(label)) {
                 categoryMatches.push(label);
             }
         }
@@ -917,8 +949,8 @@ function generateClientDeterministicFallbackDiagram(contextText, rawCode) {
         const labelMatches = rawCode.match(/\["([^"\n\r]{2,40})"\]|\[([^\[\]\n\r]{2,40})\]/g);
         if (labelMatches) {
             for (const lm of labelMatches) {
-                const clean = lm.replace(/[\[\]"]/g, '').trim();
-                if (clean.length >= 3 && clean.length <= 40 && !categoryMatches.includes(clean)) {
+                const clean = cleanLabel(lm);
+                if (clean.length >= 3 && !categoryMatches.includes(clean)) {
                     categoryMatches.push(clean);
                 }
             }
@@ -928,14 +960,63 @@ function generateClientDeterministicFallbackDiagram(contextText, rawCode) {
     if (categoryMatches.length >= 2) {
         const rootLabel = "Classification Overview";
         const diagLines = ['flowchart TD', `  Root["${rootLabel}"]`];
-        categoryMatches.slice(0, 6).forEach((cat, idx) => {
+        categoryMatches.slice(0, 5).forEach((cat, idx) => {
             const cid = `Cat_${idx + 1}`;
-            diagLines.push(`  Root --> ${cid}["${cat.replace(/"/g, "'")}"]`);
+            diagLines.push(`  Root --> ${cid}["${cat}"]`);
         });
         return diagLines.join('\n');
     }
 
-    return null;
+    // Step-based sequence fallback if sequential steps are found
+    const stepMatches = [];
+    for (const ln of lines) {
+        const sm = ln.trim().match(/^(?:Step\s*)?([0-9]+)\.?\s*[:\-]?\s*\*\*?([A-Za-z0-9][A-Za-z0-9\s\-_/]{2,40})\*\*?/i);
+        if (sm) {
+            const st = cleanLabel(sm[2]);
+            if (st.length >= 3 && !stepMatches.includes(st)) {
+                stepMatches.push(st);
+            }
+        }
+    }
+    if (stepMatches.length >= 2) {
+        const diagLines = ['flowchart TD'];
+        stepMatches.slice(0, 5).forEach((st, idx) => {
+            const sid = `Step_${idx + 1}`;
+            diagLines.push(`  ${sid}["${st}"]`);
+            if (idx > 0) {
+                diagLines.push(`  Step_${idx} --> ${sid}`);
+            }
+        });
+        return diagLines.join('\n');
+    }
+
+    return 'flowchart TD\n  Root["Overview"] --> Concepts["Key Concepts"]\n  Root --> Details["Detailed Analysis"]';
+}
+
+function isMermaidErrorSvg(svgString) {
+    if (!svgString || typeof svgString !== 'string') return true;
+    const str = svgString.trim();
+    if (!str.startsWith('<svg') && !str.includes('<svg')) return true;
+
+    // Detect actual Mermaid syntax error graphics rendered as DOM elements
+    // Note: Do NOT match '.error-icon' inside <style> tags, which is present in every valid Mermaid SVG
+    if (
+        str.includes('aria-roledescription="error"') ||
+        str.includes("aria-roledescription='error'") ||
+        str.includes('class="error-icon"') ||
+        str.includes("class='error-icon'") ||
+        str.includes('class="error-text"') ||
+        str.includes("class='error-text'") ||
+        /<text[^>]*class=["'][^"']*error-text[^"']*["'][^>]*>/i.test(str) ||
+        /<text[^>]*>\s*Syntax error/i.test(str)
+    ) {
+        return true;
+    }
+
+    return false;
+}
+if (typeof window !== 'undefined') {
+    window.isMermaidErrorSvg = isMermaidErrorSvg;
 }
 
 async function triggerMermaid() {
@@ -947,28 +1028,38 @@ async function triggerMermaid() {
         el.setAttribute('data-rendered', 'true');
         const rawCode = el.getAttribute('data-mermaid-code') || el.innerText;
         let codeToRender = sanitizeMermaidCode(rawCode);
-        let chartId = 'mermaid-chart-' + Date.now() + '-' + (idCounter++);
+        let chartId = 'chat-diagram-' + Date.now() + '-' + (idCounter++);
 
         const cleanupMermaidArtifacts = (id) => {
-            document.querySelectorAll(`[id*="${id}"], .error-icon, [id^="dmermaid"], .mermaid-syntax-error`).forEach(node => {
+            document.querySelectorAll(`[id*="${id}"], .error-icon, [id^="dchat-"], [id^="dmermaid"], .mermaid-syntax-error`).forEach(node => {
                 if (!el.contains(node)) {
                     try { node.remove(); } catch (_) {}
                 }
             });
         };
 
-        const attemptRender = async (code, cid) => {
+        const attemptRender = async (code, cid, label = 'Diagram') => {
+            console.log(`[Mermaid] Attempting render for ${label} (${cid}):\n`, code);
             if (typeof mermaid.parse === 'function') {
                 await mermaid.parse(code);
             }
             const result = await mermaid.render(cid, code);
+            console.log("Mermaid result:", result);
+            console.log("SVG length:", result?.svg?.length);
+            console.log("SVG starts with:", result?.svg?.slice(0, 200));
+            console.log("Container:", document.getElementById(cid));
+            if (typeof window !== 'undefined' && Array.isArray(window.__mermaid_debug)) {
+                window.__mermaid_debug.push({
+                    cid,
+                    hasResult: !!result,
+                    svgLength: result?.svg?.length,
+                    svgStartsWith: result?.svg?.slice(0, 100),
+                    containerFound: !!document.getElementById(cid)
+                });
+            }
             const renderedSvg = result && result.svg ? result.svg : '';
-            if (
-                !renderedSvg ||
-                renderedSvg.includes('Syntax error') ||
-                renderedSvg.includes('error-icon') ||
-                renderedSvg.includes('dmermaid-chart')
-            ) {
+            if (!renderedSvg || isMermaidErrorSvg(renderedSvg)) {
+                console.warn(`[Mermaid] Render for ${label} returned an invalid or error SVG:\n`, renderedSvg ? renderedSvg.substring(0, 300) : '<empty>');
                 throw new Error("Mermaid rendered syntax error graphic");
             }
             return renderedSvg;
@@ -976,20 +1067,34 @@ async function triggerMermaid() {
 
         let rendered = false;
 
+        const getActiveTarget = () => {
+            if (el.isConnected) return el;
+            const matches = document.querySelectorAll('.mermaid-target');
+            for (const candidate of matches) {
+                if (candidate.getAttribute('data-mermaid-code') === rawCode) {
+                    return candidate;
+                }
+            }
+            return el;
+        };
+
         // Attempt 1: primary sanitized render
         try {
-            const svg = await attemptRender(codeToRender, chartId);
+            console.log("[Mermaid] Primary source to render:\n", codeToRender);
+            const svg = await attemptRender(codeToRender, chartId, 'Primary');
             cleanupMermaidArtifacts(chartId);
-            el.innerHTML = svg;
-            el.classList.add('mermaid-success');
-            const svgEl = el.querySelector('svg');
+            const targetEl = getActiveTarget();
+            targetEl.innerHTML = svg;
+            targetEl.setAttribute('data-rendered', 'true');
+            targetEl.classList.add('mermaid-success');
+            const svgEl = targetEl.querySelector('svg');
             if (svgEl) {
                 svgEl.style.maxWidth = '100%';
                 svgEl.style.height = 'auto';
             }
             rendered = true;
         } catch (firstErr) {
-            console.warn("Mermaid primary render failed:", firstErr.message);
+            console.warn("[Mermaid] Primary render failed for source:\n" + codeToRender + "\nError: " + firstErr.message);
             cleanupMermaidArtifacts(chartId);
         }
 
@@ -997,20 +1102,23 @@ async function triggerMermaid() {
         if (!rendered) {
             const repairedCode = attemptClientMermaidRepair(codeToRender);
             if (repairedCode && repairedCode !== codeToRender) {
-                chartId = 'mermaid-repair-' + Date.now() + '-' + (idCounter++);
+                chartId = 'chat-repair-' + Date.now() + '-' + (idCounter++);
                 try {
-                    const svg = await attemptRender(repairedCode, chartId);
+                    console.log("[Mermaid] Repaired source to render:\n", repairedCode);
+                    const svg = await attemptRender(repairedCode, chartId, 'Repair');
                     cleanupMermaidArtifacts(chartId);
-                    el.innerHTML = svg;
-                    el.classList.add('mermaid-success');
-                    const svgEl = el.querySelector('svg');
+                    const targetEl = getActiveTarget();
+                    targetEl.innerHTML = svg;
+                    targetEl.setAttribute('data-rendered', 'true');
+                    targetEl.classList.add('mermaid-success');
+                    const svgEl = targetEl.querySelector('svg');
                     if (svgEl) {
                         svgEl.style.maxWidth = '100%';
                         svgEl.style.height = 'auto';
                     }
                     rendered = true;
                 } catch (repairErr) {
-                    console.warn("Mermaid repair attempt failed:", repairErr.message);
+                    console.warn("[Mermaid] Repair attempt failed for source:\n" + repairedCode + "\nError: " + repairErr.message);
                     cleanupMermaidArtifacts(chartId);
                 }
             }
@@ -1018,24 +1126,35 @@ async function triggerMermaid() {
 
         // Attempt 3: deterministic fallback diagram from context
         if (!rendered) {
-            const cardEl = el.closest('.mermaid-diagram-card') || el.closest('.message-card');
-            const contextText = cardEl ? cardEl.innerText : '';
+            const messageEl = el.closest('.prose-dark')?.parentElement || el.closest('.message-card') || el.closest('.group') || el.parentElement;
+            const contextText = messageEl ? messageEl.innerText : '';
             const fallbackCode = generateClientDeterministicFallbackDiagram(contextText, rawCode);
             if (fallbackCode) {
-                chartId = 'mermaid-fallback-' + Date.now() + '-' + (idCounter++);
+                chartId = 'chat-fallback-' + Date.now() + '-' + (idCounter++);
                 try {
-                    const svg = await attemptRender(fallbackCode, chartId);
+                    console.log("[Mermaid] Deterministic fallback source to render:\n", fallbackCode);
+                    const svg = await attemptRender(fallbackCode, chartId, 'Fallback');
                     cleanupMermaidArtifacts(chartId);
-                    el.innerHTML = svg;
-                    el.classList.add('mermaid-success');
-                    const svgEl = el.querySelector('svg');
+                    const targetEl = getActiveTarget();
+                    targetEl.innerHTML = svg;
+                    targetEl.setAttribute('data-rendered', 'true');
+                    targetEl.classList.add('mermaid-success');
+                    targetEl.setAttribute('data-mermaid-code', fallbackCode);
+                    const cardEl = targetEl.closest('.mermaid-diagram-card');
+                    if (cardEl) {
+                        const copyBtn = cardEl.querySelector('[data-action="copy-diagram"]');
+                        if (copyBtn) copyBtn.setAttribute('data-code', fallbackCode);
+                        const pre = cardEl.querySelector('.mermaid-raw-source');
+                        if (pre) pre.textContent = fallbackCode;
+                    }
+                    const svgEl = targetEl.querySelector('svg');
                     if (svgEl) {
                         svgEl.style.maxWidth = '100%';
                         svgEl.style.height = 'auto';
                     }
                     rendered = true;
                 } catch (fallbackErr) {
-                    console.warn("Mermaid deterministic fallback failed:", fallbackErr.message);
+                    console.warn("[Mermaid] Deterministic fallback failed for source:\n" + fallbackCode + "\nError: " + fallbackErr.message);
                     cleanupMermaidArtifacts(chartId);
                 }
             }
@@ -1044,13 +1163,18 @@ async function triggerMermaid() {
         // Final graceful fallback: never show Mermaid's error SVG or large red panel
         if (!rendered) {
             cleanupMermaidArtifacts(chartId);
-            el.innerHTML = renderMermaidFallbackState(codeToRender, "Diagram synthesis could not be validated.");
+            const targetEl = getActiveTarget();
+            targetEl.innerHTML = renderMermaidFallbackState(codeToRender, "Diagram synthesis could not be validated.");
         }
     }
 }
 
 function openDiagramZoomModal(cardEl) {
     if (!cardEl) return;
+    if (typeof AskMyNotesVisuals !== 'undefined' && typeof AskMyNotesVisuals.openDiagramInspector === 'function') {
+        AskMyNotesVisuals.openDiagramInspector(cardEl);
+        return;
+    }
     const svg = cardEl.querySelector('.mermaid-target svg');
     if (!svg) {
         showToast("Diagram graphic is not ready to zoom.", "info");

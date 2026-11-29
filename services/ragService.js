@@ -378,7 +378,19 @@ function formatCleanAnswer(text) {
         if ((s.startsWith("'") && s.endsWith("'") && s.length >= 2) || (s.startsWith('"') && s.endsWith('"') && s.length >= 2)) {
           s = s.slice(1, -1).trim();
         }
-        return s.replace(/"/g, "'");
+        s = s.replace(/"/g, "'");
+        s = s.replace(/[\r\n]+/g, ' ');
+        const openP = (s.match(/\(/g) || []).length;
+        const closeP = (s.match(/\)/g) || []).length;
+        const isEnumeration = /^(?:(?:Option|Step|Item|Case)\s+)?[A-Za-z0-9]\)\s*/i.test(s);
+        if (closeP > openP && !isEnumeration) {
+          let diff = closeP - openP;
+          s = s.replace(/\)/g, (m) => (diff-- > 0 ? '' : m));
+        } else if (openP > closeP) {
+          let diff = openP - closeP;
+          s = s.replace(/\(/g, (m) => (diff-- > 0 ? '' : m));
+        }
+        return s.trim();
       };
       const cleanId = (rawId) => {
         let cleaned = (rawId || '').trim().replace(/[^a-zA-Z0-9_]/g, '_');
@@ -428,8 +440,10 @@ function formatCleanAnswer(text) {
         }
 
         // 0. Convert single-quoted bracket labels into double quotes (e.g. A['txt'] -> A["txt"], A(['txt']) -> A(["txt"]))
+        const pairMap = { '[': ']', '(': ')', '{': '}', '([': '])', '((': '))' };
         l = l.replace(/\b([a-zA-Z0-9_\-]+)\s*(\(\[|\(\(|\[|\{|\()\'([^\'\n\r]+)\'(\]\)|\)\)|\]|\}|\))/g, (m, id, ob, text, cb) => {
-          return `${cleanId(id)}${ob}"${cleanLabel(text)}"${cb}`;
+          const expectedCb = pairMap[ob] || cb;
+          return `${cleanId(id)}${ob}"${cleanLabel(text)}"${expectedCb}`;
         });
 
         // 1. Convert edge labels: -->|'label'| or -->|label| -> -->|"label"|
@@ -437,15 +451,18 @@ function formatCleanAnswer(text) {
           return `${arrow}|"${cleanLabel(label)}"| `;
         });
 
-        // 2. Mask already double-quoted substrings
+        // 2. Mask already double-quoted substrings while cleaning internal label text
         const qSlots = [];
-        l = l.replace(/"[^"\n\r]*"/g, (qm) => {
-          qSlots.push(qm);
+        l = l.replace(/"([^"\n\r]*)"/g, (qm, inner) => {
+          qSlots.push(`"${cleanLabel(inner)}"`);
           return `__QSLOT_${qSlots.length - 1}__`;
         });
 
-        // Normalize unicode arrows and lone arrows without mangling -->, ==>, -.->
+        // Normalize unicode arrows and broken/multi-dash arrows without mangling -->, ==>, -.->
         l = l.replace(/\s*→\s*/g, ' --> ');
+        l = l.replace(/-\s*-(?:\s*-)*>/g, ' --> ');
+        l = l.replace(/-\s*-->/g, ' --> ');
+        l = l.replace(/--+>/g, ' --> ');
         l = l.replace(/(?<![-=.])->(?![->])/g, ' --> ');
         l = l.replace(/;\s*$/, '');
 

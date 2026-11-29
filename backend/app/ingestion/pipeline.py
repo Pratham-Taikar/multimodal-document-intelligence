@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.core.exceptions import EntityNotFoundError, ValidationAppError
 from app.core.logging import logger
+from app.core.sanitizer import sanitize_null_bytes, sanitize_text
 from app.db.session import async_session_factory
 from app.models.entities import (
     Document,
@@ -328,16 +329,16 @@ async def _process_version_in_session(
                 document_version_id=version.id,
                 page_number=va.page_number,
                 slide_number=va.slide_number,
-                asset_type=va.asset_type,
-                storage_key=asset_key,
-                mime_type=va.mime_type,
+                asset_type=sanitize_text(va.asset_type),
+                storage_key=sanitize_text(asset_key),
+                mime_type=sanitize_text(va.mime_type),
                 width=va.width,
                 height=va.height,
-                content_hash=asset_hash,
-                bounding_box=va.bounding_box,
-                caption=va.caption,
-                ocr_text=va.ocr_text,
-                asset_metadata=va.asset_metadata,
+                content_hash=sanitize_text(asset_hash),
+                bounding_box=sanitize_null_bytes(va.bounding_box),
+                caption=sanitize_text(va.caption) if va.caption else None,
+                ocr_text=sanitize_text(va.ocr_text) if va.ocr_text else None,
+                asset_metadata=sanitize_null_bytes(va.asset_metadata),
             )
             session.add(asset_row)
             await session.flush()
@@ -347,20 +348,21 @@ async def _process_version_in_session(
         chunk_idx_counter = 0
         for ch in parsed.chunks:
             linked_asset = ref_to_asset.get(ch.visual_asset_ref) if ch.visual_asset_ref else None
-            emb = compute_local_embedding(ch.content)
+            safe_content = sanitize_text(ch.content)
+            emb = compute_local_embedding(safe_content)
             ev = DocumentEvidence(
                 document_version_id=version.id,
                 visual_asset_id=linked_asset.id if linked_asset else None,
                 chunk_index=ch.chunk_index,
                 page_number=ch.page_number,
                 slide_number=ch.slide_number,
-                element_id=ch.element_id,
-                element_type=ch.element_type,
-                source_origin=ch.source_origin,
+                element_id=sanitize_text(ch.element_id) if ch.element_id else None,
+                element_type=sanitize_text(ch.element_type),
+                source_origin=sanitize_text(ch.source_origin),
                 confidence_score=ch.confidence_score,
-                content=ch.content,
-                bounding_box=ch.bounding_box,
-                parser_metadata=ch.parser_metadata,
+                content=safe_content,
+                bounding_box=sanitize_null_bytes(ch.bounding_box),
+                parser_metadata=sanitize_null_bytes(ch.parser_metadata),
                 embedding_vector=emb,
             )
             session.add(ev)
@@ -376,6 +378,7 @@ async def _process_version_in_session(
                 groq_api_key=groq_api_key,
             )
             if vision_desc:
+                safe_vision = sanitize_text(vision_desc)
                 linked_asset = next(iter(ref_to_asset.values()), None)
                 ev = DocumentEvidence(
                     document_version_id=version.id,
@@ -386,10 +389,10 @@ async def _process_version_in_session(
                     element_type="diagram",
                     source_origin="vision",
                     confidence_score=0.9,
-                    content=vision_desc,
+                    content=safe_vision,
                     bounding_box={"x0": 0.0, "y0": 0.0, "x1": 1.0, "y1": 1.0, "normalized": True},
                     parser_metadata={"filename": doc.original_filename, "vision_enriched": True},
-                    embedding_vector=compute_local_embedding(vision_desc),
+                    embedding_vector=compute_local_embedding(safe_vision),
                 )
                 session.add(ev)
 
@@ -397,7 +400,7 @@ async def _process_version_in_session(
             raise ValueError("No readable text or visual content could be extracted from the document.")
 
         version.page_count = parsed.page_count
-        version.extraction_metadata = parsed.extraction_metadata
+        version.extraction_metadata = sanitize_null_bytes(parsed.extraction_metadata)
         version.processing_status = "completed"
         version.processing_error = None
 
@@ -415,23 +418,40 @@ async def _process_version_in_session(
 
     except Exception as exc:
         logger.error(f"Document processing failed for version {version_id}: {exc}", exc_info=True)
+        safe_err = sanitize_text(str(exc))
+        # 1. Guarantee session returns to a clean, non-aborted transaction state
         if commit_each_stage:
             await session.rollback()
+        else:
+            if savepoint is not None:
+                try:
+                    if savepoint.is_active:
+                        await savepoint.rollback()
+                    else:
+                        await session.rollback()
+                except Exception:
+                    await session.rollback()
+            else:
+                await session.rollback()
+
+        # 2. In a clean transaction, persist the failure status so the session remains valid
+        try:
             version = await session.get(DocumentVersion, version_id)
             doc = await session.get(Document, version.document_id) if version else None
-        elif savepoint is not None and savepoint.is_active:
-            await savepoint.rollback()
-            version = await session.get(DocumentVersion, version_id)
-            doc = await session.get(Document, version.document_id) if version else None
-        if version:
-            version.processing_status = "failed"
-            version.processing_error = str(exc)
-        if doc:
-            doc.processing_status = "failed"
-            doc.processing_error = str(exc)
-            doc.updated_at = utc_now()
-        await session.flush()
-        if commit_each_stage:
-            await session.commit()
+            if version:
+                version.processing_status = "failed"
+                version.processing_error = safe_err
+            if doc:
+                doc.processing_status = "failed"
+                doc.processing_error = safe_err
+                doc.updated_at = utc_now()
+            if commit_each_stage:
+                await session.commit()
+            else:
+                await session.flush()
+        except Exception as record_err:
+            logger.error(f"Failed to record failure status for version {version_id}: {record_err}")
+            await session.rollback()
+
         return version
 

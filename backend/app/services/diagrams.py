@@ -143,11 +143,38 @@ def select_recommended_diagram_type(query: str) -> str:
 
 
 def _clean_label_content(txt: str) -> str:
-    """Strip enclosing single quotes or double quotes, and escape internal double quotes."""
+    """Strip enclosing quotes, escape internal double quotes, and balance orphan parentheses while preserving valid brackets and Unicode."""
     s = (txt or "").strip()
     if (s.startswith("'") and s.endswith("'") and len(s) >= 2) or (s.startswith('"') and s.endswith('"') and len(s) >= 2):
         s = s[1:-1].strip()
-    return s.replace('"', "'")
+    s = s.replace('"', "'")
+    s = re.sub(r"[\r\n]+", " ", s)
+
+    # Balance unmatched parentheses in node labels (e.g. "Variable Length)" -> "Variable Length")
+    # Preserve enumeration markers like "Option A)", "1)", "Step 2)"
+    open_p = s.count("(")
+    close_p = s.count(")")
+    is_enumeration = bool(re.match(r"^(?:(?:Option|Step|Item|Case)\s+)?[A-Za-z0-9]\)\s*", s, re.IGNORECASE))
+
+    if close_p > open_p and not is_enumeration:
+        diff = close_p - open_p
+        chars = list(s)
+        for idx in range(len(chars) - 1, -1, -1):
+            if chars[idx] == ")" and diff > 0:
+                chars[idx] = ""
+                diff -= 1
+        s = "".join(chars)
+    elif open_p > close_p:
+        diff = open_p - close_p
+        chars = list(s)
+        for idx in range(len(chars) - 1, -1, -1):
+            if chars[idx] == "(" and diff > 0:
+                chars[idx] = ""
+                diff -= 1
+        s = "".join(chars)
+
+    # Note: Valid brackets [x], braces {x}, colons, and Unicode are PRESERVED!
+    return s.strip()
 
 
 def _clean_node_id(raw_id: str) -> str:
@@ -169,14 +196,15 @@ def _repair_endpoint(part: str) -> str:
         return s
 
     # Node with brackets: ID[Text] or ID(Text) or ID{Text} or ID([Text]) or ID((Text))
+    pair_map = {"[": "]", "(": ")", "{": "}", "([": "])", "((": "))"}
     bm = re.match(r'^([A-Za-z0-9_\s\-]+)\s*(\(\[|\(\(|\[|\{|\()(.*?)(\]\)|\)\)|\]|\}|\))$', s)
     if bm:
         raw_id = bm.group(1).strip()
         open_b = bm.group(2)
         inner = bm.group(3)
-        close_b = bm.group(4)
         nid = _clean_node_id(raw_id)
         lbl = _clean_label_content(inner)
+        close_b = pair_map.get(open_b, "]")
         return f'{nid}{open_b}"{lbl}"{close_b}'
 
     # Bare token with spaces or punctuation or leading digits (no brackets): e.g. "Transmission Media"
@@ -267,8 +295,11 @@ def sanitize_mermaid_source(raw: str) -> str:
         if s.startswith(("#", "###", "##", "- ", "* ")) and not edge_split_pattern.search(s):
             continue
 
-        # Normalize unicode arrows and single ->
+        # Normalize unicode arrows and broken/multi-dash arrows without mangling -->, ==>, -.->
         s = s.replace("→", " --> ")
+        s = re.sub(r"-\s*-(?:\s*-)*>", " --> ", s)
+        s = re.sub(r"-\s*-->", " --> ", s)
+        s = re.sub(r"--+>", " --> ", s)
         s = re.sub(r"(?<![-=.])->(?![->])", " --> ", s)
         s = re.sub(r";\s*$", "", s)
 
@@ -278,9 +309,10 @@ def sanitize_mermaid_source(raw: str) -> str:
             continue
 
         # 0. Convert single-quoted bracket labels into double quotes (e.g. A['txt'] -> A["txt"], A(['txt']) -> A(["txt"]))
+        pair_map = {"[": "]", "(": ")", "{": "}", "([": "])", "((": "))"}
         s = re.sub(
             r'\b([A-Za-z][A-Za-z0-9_]*)\s*(\(\[|\(\(|\[|\{|\()\'([^\'\n\r]+)\'(\]\)|\)\)|\]|\}|\))',
-            lambda m: f'{_clean_node_id(m.group(1))}{m.group(2)}"{_clean_label_content(m.group(3))}"{m.group(4)}',
+            lambda m: f'{_clean_node_id(m.group(1))}{m.group(2)}"{_clean_label_content(m.group(3))}"{pair_map.get(m.group(2), m.group(4))}',
             s,
         )
 
@@ -295,7 +327,8 @@ def sanitize_mermaid_source(raw: str) -> str:
         quoted_slots: List[str] = []
 
         def _stash_quote(qm: re.Match[str]) -> str:
-            quoted_slots.append(qm.group(0))
+            cleaned = _clean_label_content(qm.group(0))
+            quoted_slots.append(f'"{cleaned}"')
             return f"__QSLOT_{len(quoted_slots) - 1}__"
 
         s = _QUOTED_STR_RE.sub(_stash_quote, s)

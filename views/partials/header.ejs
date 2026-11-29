@@ -15,44 +15,6 @@
     <!-- FontAwesome 6 Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
 
-    <!-- Tailwind CSS with Ultra-Modern Tech Palette -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    fontFamily: {
-                        sans: ['"Plus Jakarta Sans"', 'system-ui', 'sans-serif'],
-                        mono: ['"JetBrains Mono"', 'monospace'],
-                    },
-                    colors: {
-                        brand: {
-                            50: '#eef2ff',
-                            100: '#e0e7ff',
-                            200: '#c7d2fe',
-                            300: '#a5b4fc',
-                            400: '#818cf8',
-                            500: '#6366f1',
-                            600: '#4f46e5',
-                            700: '#4338ca',
-                            800: '#3730a3',
-                            900: '#312e81',
-                            950: '#1e1b4b',
-                        },
-                        dark: {
-                            bg: '#080c14',
-                            surface: '#0d131f',
-                            card: '#131b2e',
-                            border: '#1e293b',
-                            hover: '#1e293b',
-                        }
-                    }
-                }
-            }
-        }
-    </script>
-
     <!-- Markdown, Mermaid Flowcharts & Confetti for Study Modules -->
     <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/mermaid@10/dist/mermaid.min.js"></script>
@@ -99,10 +61,9 @@
         }
 
         /* Suppress raw Mermaid error bomb icons and stray error SVGs */
-        .error-icon,
-        [id^="dmermaid"],
         svg[aria-roledescription="error"],
-        .mermaid-diagram-card svg.error-icon {
+        .mermaid-diagram-card svg.error-icon,
+        .mermaid-syntax-error {
             display: none !important;
         }
 

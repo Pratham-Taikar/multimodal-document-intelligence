@@ -198,3 +198,127 @@ APA: Vaswani (2017)...`;
   assert.ok(bibSections[0].icon.includes("fa-quote-left"));
 });
 
+test("5. visualComponents.js exports openDiagramInspector with zoom, pan, and fit controls", () => {
+  const fs = require("fs");
+  const path = require("path");
+  const vm = require("vm");
+
+  const code = fs.readFileSync(path.join(__dirname, "../public/js/visualComponents.js"), "utf8");
+  const noop = () => {};
+  const mockElements = new Map();
+
+  const sandbox = {
+    window: { innerWidth: 1280, addEventListener: noop },
+    document: {
+      body: { appendChild: noop },
+      getElementById: (id) => mockElements.get(id) || null,
+      createElement: (tag) => {
+        const el = {
+          tagName: tag.toUpperCase(),
+          id: "",
+          className: "",
+          innerHTML: "",
+          classList: {
+            contains: () => false,
+            remove: noop,
+            add: noop,
+          },
+          addEventListener: noop,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+          style: {},
+        };
+        return el;
+      },
+      addEventListener: noop,
+    },
+    navigator: { clipboard: { writeText: async () => {} } },
+    Set,
+    Map,
+    Array,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    setTimeout: noop,
+    console,
+  };
+  sandbox.window.global = sandbox.window;
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox);
+
+  assert.ok(sandbox.window.AskMyNotesVisuals);
+  assert.equal(typeof sandbox.window.AskMyNotesVisuals.openDiagramInspector, "function");
+  assert.equal(typeof sandbox.window.AskMyNotesVisuals.diaFitToScreen, "function");
+  assert.equal(typeof sandbox.window.AskMyNotesVisuals.diaResetZoom, "function");
+  assert.equal(typeof sandbox.window.AskMyNotesVisuals.closeDiagramInspector, "function");
+});
+
+test("6. research.js parseAnalysisSections categorizes critique, methodology, and citations with custom styling", () => {
+  const fs = require("fs");
+  const path = require("path");
+  const vm = require("vm");
+
+  const code = fs.readFileSync(path.join(__dirname, "../public/js/research.js"), "utf8");
+  const noop = () => {};
+  const sandbox = {
+    window: { innerWidth: 1280, addEventListener: noop },
+    document: {
+      body: { dataset: {}, style: {}, appendChild: noop, removeChild: noop },
+      getElementById: () => null,
+      addEventListener: noop,
+      querySelectorAll: () => [],
+    },
+    localStorage: { getItem: () => null, setItem: noop, removeItem: noop },
+    navigator: { clipboard: { writeText: async () => {} } },
+    URL: { createObjectURL: () => "blob:test", revokeObjectURL: noop },
+    Blob: class { constructor(parts, opts) { this.parts = parts; this.opts = opts; } },
+    Set,
+    Map,
+    Array,
+    JSON,
+    Math,
+    Date,
+    RegExp,
+    Error,
+    Number,
+    String,
+    Boolean,
+    setTimeout,
+    console,
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(code, sandbox);
+
+  // Peer critique parsing
+  const critiqueSample = `
+> [!NOTE]
+> AI-enhanced analysis is verified.
+
+### 1. Strengths
+- Highly novel formulation.
+
+### 2. Limitations
+- Author-Acknowledged Limitations: High computational memory.
+- Potential Methodological Weaknesses: Limited dataset benchmarks.
+
+### 3. Critical Evaluation
+- Reproducibility concerns.
+
+### 5. Reviewer Recommendation & Rationale
+- Recommendation: Strong Accept.
+`;
+
+  const critiqueSections = sandbox.parseAnalysisSections(critiqueSample);
+  assert.ok(critiqueSections.preamble.includes("AI-enhanced analysis is verified"));
+  assert.equal(critiqueSections.length, 4);
+  assert.ok(critiqueSections[0].customBorder.includes("border-emerald-500"));
+  assert.ok(critiqueSections[1].customBorder.includes("border-amber-500"));
+  assert.ok(critiqueSections[3].customBorder.includes("border-indigo-500"));
+});
+
+

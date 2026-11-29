@@ -258,21 +258,29 @@ function downloadFileBlob(content, filename, mimeType = "text/plain;charset=utf-
 }
 
 function parseAnalysisSections(markdownText) {
-    if (!markdownText) return [];
+    if (!markdownText) {
+        const empty = [];
+        empty.preamble = "";
+        return empty;
+    }
     const text = String(markdownText).trim();
 
     const headingRe = /^#{2,3}\s+(.+)$/gm;
     const matches = [...text.matchAll(headingRe)];
 
     if (matches.length === 0) {
-        return [{
+        const fallbackList = [{
             id: 'section-1',
             title: 'Research Analysis',
             icon: 'fa-book-open text-indigo-400',
+            customBorder: '',
             content: text,
         }];
+        fallbackList.preamble = "";
+        return fallbackList;
     }
 
+    const preamble = matches[0].index > 0 ? text.substring(0, matches[0].index).trim() : "";
     const sections = [];
     for (let i = 0; i < matches.length; i++) {
         const curMatch = matches[i];
@@ -283,32 +291,47 @@ function parseAnalysisSections(markdownText) {
 
         const low = rawTitle.toLowerCase();
         let icon = 'fa-bookmark text-slate-400';
-        if (low.includes('overview')) icon = 'fa-book-open text-indigo-400';
+        let customBorder = '';
+        if (low.includes('overview') || low.includes('metadata')) icon = 'fa-book-open text-indigo-400';
         else if (low.includes('system architecture') || low.includes('architecture') || low.includes('pipeline')) icon = 'fa-diagram-project text-indigo-400';
-        else if (low.includes('metadata') || low.includes('title')) icon = 'fa-file-lines text-blue-400';
-        else if (low.includes('abstract') || low.includes('executive summary') || low.includes('summary') || low.includes('goal') || low.includes('objective')) icon = 'fa-bullseye text-violet-400';
-        else if (low.includes('problem') || low.includes('gap')) icon = 'fa-circle-question text-rose-400';
+        else if (low.includes('abstract') || low.includes('goal') || low.includes('objective')) icon = 'fa-bullseye text-violet-400';
+        else if (low.includes('problem') || low.includes('motivation') || low.includes('challenge')) icon = 'fa-circle-question text-rose-400';
+        else if (low.includes('solution') || low.includes('proposed')) icon = 'fa-lightbulb text-amber-400';
         else if (low.includes('contribution') || low.includes('novelty')) icon = 'fa-award text-amber-400';
-        else if (low.includes('method') || low.includes('workflow') || low.includes('formulation')) icon = 'fa-layer-group text-blue-400';
-        else if (low.includes('algorithm') || low.includes('procedure') || low.includes('pseudocode')) icon = 'fa-code text-cyan-400';
-        else if (low.includes('experiment') || low.includes('setup') || low.includes('benchmark') || low.includes('training')) icon = 'fa-flask text-purple-400';
+        else if (low.includes('method') || low.includes('workflow') || low.includes('approach') || low.includes('design')) icon = 'fa-layer-group text-blue-400';
+        else if (low.includes('dataset') || low.includes('source')) icon = 'fa-database text-cyan-400';
+        else if (low.includes('preprocessing') || low.includes('feature')) icon = 'fa-filter text-teal-400';
+        else if (low.includes('algorithm') || low.includes('formulation') || low.includes('model')) icon = 'fa-code text-cyan-400';
+        else if (low.includes('training') || low.includes('procedure') || low.includes('implementation')) icon = 'fa-gear text-purple-400';
+        else if (low.includes('evaluation') || low.includes('benchmark') || low.includes('metrics')) icon = 'fa-flask text-emerald-400';
         else if (low.includes('result') || low.includes('finding') || low.includes('empirical')) icon = 'fa-chart-line text-emerald-400';
-        else if (low.includes('limitation') || low.includes('edge case') || low.includes('failure') || low.includes('vulnerabilit') || low.includes('flaw')) icon = 'fa-triangle-exclamation text-amber-400';
-        else if (low.includes('takeaway') || low.includes('recommendation')) icon = 'fa-key text-cyan-400';
+        else if (low.includes('limitation') || low.includes('weakness') || low.includes('flaw')) {
+            icon = 'fa-triangle-exclamation text-amber-400';
+            customBorder = 'border-amber-500/40 bg-amber-950/15 shadow-amber-950/20';
+        } else if (low.includes('strength') || low.includes('soundness')) {
+            icon = 'fa-thumbs-up text-emerald-400';
+            customBorder = 'border-emerald-500/40 bg-emerald-950/15 shadow-emerald-950/20';
+        } else if (low.includes('critical evaluation') || low.includes('concern')) {
+            icon = 'fa-microscope text-violet-400';
+            customBorder = 'border-violet-500/30 bg-violet-950/15';
+        } else if (low.includes('suggestion') || low.includes('improvement')) {
+            icon = 'fa-arrow-trend-up text-blue-400';
+        } else if (low.includes('verdict') || low.includes('recommendation') || low.includes('rationale')) {
+            icon = 'fa-gavel text-amber-400';
+            customBorder = 'border-indigo-500/50 bg-indigo-950/25 shadow-indigo-950/30';
+        } else if (low.includes('takeaway') || low.includes('conclusion')) icon = 'fa-key text-cyan-400';
         else if (low.includes('bibtex') || low.includes('citation')) icon = 'fa-quote-left text-indigo-400';
-        else if (low.includes('strength') || low.includes('soundness')) icon = 'fa-thumbs-up text-emerald-400';
-        else if (low.includes('concern') || low.includes('weakness') || low.includes('claim')) icon = 'fa-circle-exclamation text-rose-400';
-        else if (low.includes('reproducibility') || low.includes('open science')) icon = 'fa-code-branch text-blue-400';
-        else if (low.includes('verdict') || low.includes('chair') || low.includes('decision')) icon = 'fa-gavel text-violet-400';
 
         sections.push({
             id: `section-${i + 1}`,
             title: rawTitle,
             icon,
+            customBorder,
             content: body,
         });
     }
 
+    sections.preamble = preamble;
     return sections;
 }
 
@@ -388,6 +411,20 @@ function renderLoadingSkeleton(mode, forceRegenerate) {
     `;
 }
 
+function sanitizeResearchMermaidCode(raw) {
+    if (typeof sanitizeMermaidCode === 'function') return sanitizeMermaidCode(raw);
+    let code = String(raw || '').trim().replace(/^```(?:mermaid)?\s*/i, '').replace(/```\s*$/i, '').trim();
+    code = code.replace(/-\s*-(?:\s*-)*>/g, ' --> ');
+    code = code.replace(/-\s*-->/g, ' --> ');
+    code = code.replace(/--+>/g, ' --> ');
+    code = code.replace(/\s*→\s*/g, ' --> ');
+    code = code.replace(/(?<![-=.])->(?![->])/g, ' --> ');
+    if (!/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|gitGraph|mindmap)\b/i.test(code)) {
+        code = 'flowchart TD\n' + code;
+    }
+    return code;
+}
+
 async function triggerResearchMermaid() {
     if (typeof mermaid === 'undefined') return;
     const targets = document.querySelectorAll('#research-analysis-output .mermaid-target:not([data-rendered="true"])');
@@ -395,7 +432,7 @@ async function triggerResearchMermaid() {
     for (const el of targets) {
         el.setAttribute('data-rendered', 'true');
         const rawCode = el.getAttribute('data-mermaid-code') || el.innerText;
-        let sanitized = typeof sanitizeMermaidCode === 'function' ? sanitizeMermaidCode(rawCode) : rawCode;
+        let sanitized = sanitizeResearchMermaidCode(rawCode);
         let chartId = 'research-mermaid-' + Date.now() + '-' + (idCounter++);
 
         const cleanupMermaidArtifacts = (id) => {
@@ -406,13 +443,18 @@ async function triggerResearchMermaid() {
             });
         };
 
-        const attemptRender = async (code, cid) => {
+        const attemptRender = async (code, cid, label = 'Research Diagram') => {
+            console.log(`[Mermaid] Attempting render for ${label} (${cid}):\n`, code);
             if (typeof mermaid.parse === 'function') {
                 await mermaid.parse(code);
             }
             const result = await mermaid.render(cid, code);
             const renderedSvg = result && result.svg ? result.svg : '';
-            if (!renderedSvg || renderedSvg.includes('Syntax error') || renderedSvg.includes('error-icon')) {
+            const isError = typeof isMermaidErrorSvg === 'function'
+                ? isMermaidErrorSvg(renderedSvg)
+                : (!renderedSvg || renderedSvg.includes('aria-roledescription="error"') || renderedSvg.includes('class="error-icon"') || /<text[^>]*>\s*Syntax error/i.test(renderedSvg));
+            if (!renderedSvg || isError) {
+                console.warn(`[Mermaid] Render for ${label} produced an invalid or error SVG:\n`, renderedSvg ? renderedSvg.substring(0, 300) : '<empty>');
                 throw new Error("Mermaid syntax error graphic");
             }
             return renderedSvg;
@@ -548,6 +590,7 @@ function renderAnalysisResult(data) {
 
     const paperName = activePaperDetail?.document?.display_name || "Research_Paper";
     const safeFileBase = paperName.replace(/[^a-zA-Z0-9_\-]/g, "_");
+    const mode = data.analysis_mode || activeAnalysisMode || "breakdown";
 
     const isFallback = (data.model_provider === 'evidence_fallback' || data.provider === 'evidence_fallback' || data.model_name === 'evidence_preserving_extraction');
 
@@ -560,11 +603,84 @@ function renderAnalysisResult(data) {
     const rawContent = String(data.content || "No content generated.");
 
     // Extract BibTeX block if present for special actions
-    const bibtexMatch = rawContent.match(/```bibtex\s*([\s\S]*?)```/i) || rawContent.match(/(@article\{[\s\S]*?\n\})/i);
+    const bibtexMatch = rawContent.match(/```bibtex\s*([\s\S]*?)```/i) || rawContent.match(/(@(?:article|inproceedings|techreport|misc)\{[\s\S]*?\n\})/i);
     const extractedBibtex = bibtexMatch ? bibtexMatch[1].trim() : "";
 
     // Parse sections into structured cards
     activeRenderedSections = parseAnalysisSections(rawContent);
+    const preamble = activeRenderedSections.preamble || "";
+
+    // Feature-specific top hero banners
+    let featureHero = "";
+    if (mode === "breakdown") {
+        featureHero = `
+            <div class="p-3.5 rounded-xl bg-gradient-to-r from-indigo-950/40 via-purple-950/30 to-slate-950 border border-indigo-500/30 mb-4 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
+                    <div class="w-8 h-8 rounded-lg bg-indigo-500/20 border border-indigo-500/40 flex items-center justify-center text-indigo-300 flex-shrink-0">
+                        <i class="fa-solid fa-book-open"></i>
+                    </div>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h4 class="text-xs font-bold text-white tracking-wide uppercase font-mono">Paper Breakdown & Architecture Overview</h4>
+                            <span class="text-[9px] font-mono px-2 py-0.2 rounded-full bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">7 Core Academic Sections</span>
+                        </div>
+                        <p class="text-[11px] text-slate-400 mt-0.5">Comprehensive decomposition covering problem motivation, objectives, proposed system, key techniques, experimental contributions, and takeaways.</p>
+                    </div>
+                </div>
+            </div>
+        `;
+    } else if (mode === "methodology") {
+        featureHero = `
+            <div class="p-3.5 rounded-xl bg-gradient-to-r from-blue-950/40 via-cyan-950/30 to-slate-950 border border-blue-500/30 mb-4 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
+                    <div class="w-8 h-8 rounded-lg bg-blue-500/20 border border-blue-500/40 flex items-center justify-center text-blue-300 flex-shrink-0">
+                        <i class="fa-solid fa-layer-group"></i>
+                    </div>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h4 class="text-xs font-bold text-white tracking-wide uppercase font-mono">Methodology & Systems Architecture</h4>
+                            <span class="text-[9px] font-mono px-2 py-0.2 rounded-full bg-blue-500/20 text-blue-300 border border-blue-500/30">9 Execution Stages</span>
+                        </div>
+                        <p class="text-[11px] text-slate-400 mt-0.5">Step-by-step experimental approach, dataset pipelines, mathematical formulations, algorithmic procedures, system architecture, and training details.</p>
+                    </div>
+                </div>
+            </div>
+        `;
+    } else if (mode === "critique") {
+        featureHero = `
+            <div class="p-3.5 rounded-xl bg-gradient-to-r from-purple-950/40 via-pink-950/30 to-slate-950 border border-purple-500/30 mb-4 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
+                    <div class="w-8 h-8 rounded-lg bg-purple-500/20 border border-purple-500/40 flex items-center justify-center text-purple-300 flex-shrink-0">
+                        <i class="fa-solid fa-microscope"></i>
+                    </div>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h4 class="text-xs font-bold text-white tracking-wide uppercase font-mono">Peer Critique & Academic Review</h4>
+                            <span class="text-[9px] font-mono px-2 py-0.2 rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">Area Chair Assessment</span>
+                        </div>
+                        <p class="text-[11px] text-slate-400 mt-0.5">Critical evaluation distinguishing author-acknowledged limits from potential methodological weaknesses, evidence sufficiency, reproducibility, and reviewer recommendation.</p>
+                    </div>
+                </div>
+            </div>
+        `;
+    } else if (mode === "citations") {
+        featureHero = `
+            <div class="p-3.5 rounded-xl bg-gradient-to-r from-emerald-950/40 via-teal-950/30 to-slate-950 border border-emerald-500/30 mb-4 flex items-center justify-between gap-3">
+                <div class="flex items-center gap-3">
+                    <div class="w-8 h-8 rounded-lg bg-emerald-500/20 border border-emerald-500/40 flex items-center justify-center text-emerald-300 flex-shrink-0">
+                        <i class="fa-solid fa-quote-left"></i>
+                    </div>
+                    <div>
+                        <div class="flex items-center gap-2">
+                            <h4 class="text-xs font-bold text-white tracking-wide uppercase font-mono">Citations & BibTeX Export</h4>
+                            <span class="text-[9px] font-mono px-2 py-0.2 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">Verified Academic Provenance</span>
+                        </div>
+                        <p class="text-[11px] text-slate-400 mt-0.5">Multi-style formatted citations (IEEE default, APA, MLA), validated BibTeX code block, and verified vs missing field provenance checklist.</p>
+                    </div>
+                </div>
+            </div>
+        `;
+    }
 
     // Render individual section cards
     const sectionsHtml = activeRenderedSections.map((sec, idx) => {
@@ -576,17 +692,31 @@ function renderAnalysisResult(data) {
                 const cleanCode = code.trim();
                 const safeAttr = esc(cleanCode);
                 return `
-                    <div class="mermaid-diagram-card my-3 p-4 bg-[#080c14] border border-indigo-500/30 rounded-xl shadow-lg text-center">
-                        <div class="flex items-center justify-between pb-2 mb-2 border-b border-slate-800 text-xs text-indigo-400 font-mono">
-                            <span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> Architecture Pipeline</span>
-                            <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(cleanCode)}')); showToast('Mermaid code copied', 'success')"
-                                class="text-slate-400 hover:text-white text-[11px] px-2 py-0.5 rounded hover:bg-slate-800">
-                                <i class="fa-regular fa-copy mr-1"></i>Copy Code
-                            </button>
+                    <div class="mermaid-diagram-card my-4 p-4 bg-[#080c14] border border-indigo-500/30 rounded-2xl shadow-xl text-center">
+                        <div class="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 text-xs text-indigo-400 font-mono gap-2">
+                            <span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> Architecture Pipeline Diagram</span>
+                            <div class="flex items-center gap-1.5">
+                                <button type="button" data-action="zoom-diagram" onclick="AskMyNotesVisuals.openDiagramInspector(this.closest('.mermaid-diagram-card'))"
+                                    class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Zoom & Pan Diagram Inspector">
+                                    <i class="fa-solid fa-expand"></i>
+                                    <span>Zoom</span>
+                                </button>
+                                <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(cleanCode)}')); showToast('Mermaid code copied', 'success')"
+                                    class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Copy Mermaid Code">
+                                    <i class="fa-regular fa-copy"></i>
+                                    <span>Copy Code</span>
+                                </button>
+                                <button type="button" onclick="this.closest('.mermaid-diagram-card').querySelector('.mermaid-raw-source')?.classList.toggle('hidden')"
+                                    class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Toggle Mermaid Source">
+                                    <i class="fa-solid fa-code"></i>
+                                    <span>Source</span>
+                                </button>
+                            </div>
                         </div>
                         <div class="mermaid-target text-xs text-slate-200 min-h-[60px] flex items-center justify-center" data-mermaid-code="${safeAttr}">
-                            <div class="text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin mr-1"></i>Rendering diagram...</div>
+                            <div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Synthesizing interactive diagram...</div>
                         </div>
+                        <pre class="mermaid-raw-source hidden mt-3 p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 text-left overflow-x-auto whitespace-pre">${safeAttr}</pre>
                     </div>
                 `;
             });
@@ -596,17 +726,18 @@ function renderAnalysisResult(data) {
         let extraBibtexBox = "";
         if (sec.title.toLowerCase().includes("bibtex") && extractedBibtex) {
             extraBibtexBox = `
-                <div class="mt-3 p-3 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-2">
-                    <span class="text-xs font-mono text-indigo-300 flex items-center gap-1.5">
-                        <i class="fa-solid fa-file-code"></i> Standard BibTeX Entry
+                <div class="mt-3 p-3.5 rounded-xl bg-slate-950 border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
+                    <span class="text-xs font-mono text-indigo-300 flex items-center gap-2">
+                        <i class="fa-solid fa-file-code text-indigo-400"></i>
+                        <span>Standard Verified BibTeX Entry</span>
                     </span>
                     <div class="flex items-center gap-2">
                         <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(extractedBibtex)}')); showToast('BibTeX copied to clipboard!', 'success')"
-                            class="px-2.5 py-1 rounded bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold flex items-center gap-1 transition-colors">
+                            class="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold flex items-center gap-1 transition-colors">
                             <i class="fa-regular fa-copy"></i> Copy BibTeX
                         </button>
                         <button type="button" onclick="downloadFileBlob(decodeURIComponent('${encodeURIComponent(extractedBibtex)}'), '${safeFileBase}.bib', 'application/x-bibtex')"
-                            class="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold flex items-center gap-1 transition-colors">
+                            class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-[11px] font-semibold flex items-center gap-1 transition-colors">
                             <i class="fa-solid fa-download"></i> Download .bib
                         </button>
                     </div>
@@ -614,8 +745,31 @@ function renderAnalysisResult(data) {
             `;
         }
 
+        // Dedicated IEEE Citation quick-copy helper if section contains formatted citations
+        let extraCitationHelper = "";
+        if (sec.title.toLowerCase().includes("citation") && !sec.title.toLowerCase().includes("bibtex")) {
+            const ieeeMatch = bodyContent.match(/IEEE Style[^\n:]*:\*?\*?\s*([^\n]+)/i);
+            if (ieeeMatch) {
+                const ieeeText = ieeeMatch[1].replace(/^[ "']+|[ "']+$/g, "").trim();
+                extraCitationHelper = `
+                    <div class="mt-3 p-3 rounded-xl bg-slate-950/80 border border-indigo-500/25 flex items-center justify-between gap-2.5">
+                        <div class="min-w-0 flex items-center gap-2 text-xs">
+                            <span class="text-[10px] font-mono uppercase font-bold px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">IEEE</span>
+                            <span class="text-slate-300 font-serif italic truncate" title="${esc(ieeeText)}">${esc(ieeeText)}</span>
+                        </div>
+                        <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(ieeeText)}')); showToast('IEEE citation copied!', 'success')"
+                            class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 text-slate-300 hover:text-white text-[11px] font-semibold flex items-center gap-1 flex-shrink-0 transition-colors">
+                            <i class="fa-regular fa-copy text-[10px]"></i> Copy IEEE
+                        </button>
+                    </div>
+                `;
+            }
+        }
+
+        const cardBorderCls = sec.customBorder || "bg-[#0b0f19]/90 border border-slate-800 hover:border-slate-700/80";
+
         return `
-            <div class="bg-[#0b0f19]/90 border border-slate-800 hover:border-slate-700/80 rounded-2xl p-4 sm:p-5 shadow-lg transition-all space-y-3">
+            <div class="${cardBorderCls} rounded-2xl p-4 sm:p-5 shadow-lg transition-all space-y-3">
                 <div class="flex items-center justify-between gap-3 border-b border-slate-800/80 pb-3">
                     <div class="flex items-center gap-2.5 min-w-0 cursor-pointer" onclick="toggleSectionCollapse(${idx})">
                         <div class="w-7 h-7 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center text-xs flex-shrink-0">
@@ -638,6 +792,7 @@ function renderAnalysisResult(data) {
                     </div>
                 </div>
                 <div id="section-body-${idx}" class="prose-dark text-xs sm:text-sm leading-relaxed text-slate-200 overflow-x-auto">
+                    ${extraCitationHelper}
                     ${renderMd(bodyContent)}
                     ${extraBibtexBox}
                 </div>
@@ -686,6 +841,13 @@ function renderAnalysisResult(data) {
                 ${downloadBibtexBtn}
             </div>
         </div>
+        ${featureHero}
+        ${preamble ? `
+            <div class="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 mb-4 flex items-start gap-2.5">
+                <i class="fa-solid fa-circle-info text-amber-400 text-sm mt-0.5 flex-shrink-0"></i>
+                <div class="space-y-1">${renderMd(preamble)}</div>
+            </div>
+        ` : ""}
         <div id="analysis-sections-container" class="space-y-4">
             ${sectionsHtml}
         </div>

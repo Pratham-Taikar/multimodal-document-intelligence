@@ -106,8 +106,8 @@
             const loc = va.page_number
                 ? `Page ${va.page_number}`
                 : va.slide_number
-                ? `Slide ${va.slide_number}`
-                : "Visual";
+                    ? `Slide ${va.slide_number}`
+                    : "Visual";
 
             return `
                 <div class="bg-[#080c14] border border-slate-800 hover:border-violet-500/50 rounded-xl overflow-hidden shadow-lg transition-all group">
@@ -375,6 +375,54 @@
         `;
     }
 
+    function openDiagramInspector(sourceElOrSvg) {
+        if (!sourceElOrSvg) return;
+        let svg = null;
+        let rawCode = "";
+
+        if (sourceElOrSvg.tagName && sourceElOrSvg.tagName.toLowerCase() === "svg") {
+            svg = sourceElOrSvg;
+            const parentTarget = svg.closest(".mermaid-target") || svg.closest(".mermaid-diagram-card");
+            rawCode = parentTarget?.getAttribute("data-mermaid-code") || "";
+        } else if (sourceElOrSvg instanceof HTMLElement) {
+            svg = sourceElOrSvg.querySelector("svg");
+            rawCode = sourceElOrSvg.getAttribute("data-mermaid-code") ||
+                sourceElOrSvg.querySelector(".mermaid-target")?.getAttribute("data-mermaid-code") ||
+                sourceElOrSvg.querySelector(".mermaid-raw-source")?.textContent ||
+                "";
+        }
+
+        if (!svg) {
+            if (typeof global.showToast === "function") global.showToast("Diagram graphic is not ready to inspect.", "info");
+            return;
+        }
+
+        const modal = ensureDiagramInspectorModal();
+        const canvas = document.getElementById("dia-canvas");
+        if (!canvas) return;
+
+        canvas.innerHTML = "";
+        const clone = svg.cloneNode(true);
+        clone.removeAttribute("style");
+        clone.style.display = "block";
+        clone.style.pointerEvents = "auto";
+        canvas.appendChild(clone);
+
+        diaSvgEl = clone;
+        diaRawCode = rawCode;
+
+        modal.classList.remove("hidden");
+        // Center and fit nicely initially
+        setTimeout(() => {
+            diaFitToScreen();
+        }, 30);
+    }
+
+    function closeDiagramInspector() {
+        const modal = document.getElementById("diagramInspectorModal");
+        if (modal) modal.classList.add("hidden");
+    }
+
     global.AskMyNotesVisuals = {
         escapeHtml,
         registerCitation,
@@ -387,6 +435,10 @@
         copyExcerpt,
         copyReference,
         formatLocator,
+        openDiagramInspector,
+        closeDiagramInspector,
+        diaResetZoom,
+        diaFitToScreen,
     };
 })(window);
 
