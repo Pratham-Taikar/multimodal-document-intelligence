@@ -216,7 +216,7 @@ PRESENTATION RULES:
     // Ensure citations mode has a clean BibTeX block if LLM missed it
     if (mode === 'citations' && analysis && !/```bibtex[\s\S]*?```/i.test(analysis)) {
       const cleanKey = docName.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'Paper';
-      const fallbackBib = `\`\`\`bibtex\n@misc{${cleanKey}_2026,\n  title = "${docName.replace(/\.[^/.]+$/, '')}",\n  year = "2026",\n  note = "Extracted from ${docName}"\n}\n\`\`\``;
+      const fallbackBib = `\`\`\`bibtex\n@misc{${cleanKey},\n  title = "${docName.replace(/\.[^/.]+$/, '')}",\n  note = "Extracted from ${docName}"\n}\n\`\`\``;
       if (analysis.includes('### 2. BibTeX Entry')) {
         analysis = analysis.replace('### 2. BibTeX Entry', `### 2. BibTeX Entry\n${fallbackBib}`);
       } else {
@@ -248,7 +248,7 @@ function generateServiceFallback(mode, chunks, docName) {
 
   if (mode === 'methodology') {
     return [
-      "> [!NOTE]\n> **AI-enhanced analysis is temporarily unavailable.** Showing a structured methodological extraction.\n",
+      "AI synthesis is temporarily unavailable — showing a structured methodological extraction.\n",
       "### 1. Research Approach & Experimental Design",
       `- **Methodological Paradigm:** ${c1}`,
       "\n### 2. Dataset & Data Sources",
@@ -273,7 +273,7 @@ function generateServiceFallback(mode, chunks, docName) {
 
   if (mode === 'critique') {
     return [
-      "> [!NOTE]\n> **AI-enhanced analysis is temporarily unavailable.** Showing a grounded critique overview.\n",
+      "AI synthesis is temporarily unavailable — showing a grounded critique overview.\n",
       "### 1. Strengths",
       `- **Novelty & Contribution:** Direct formulation from paper text: ${c1}`,
       `- **Technical Depth:** Methodological grounding verified across ${chunks.length} sections.`,
@@ -296,29 +296,28 @@ function generateServiceFallback(mode, chunks, docName) {
 
   if (mode === 'citations') {
     return [
-      "> [!NOTE]\n> **AI-enhanced analysis is temporarily unavailable.** Showing bibliographic extraction.\n",
+      "AI synthesis is temporarily unavailable — showing a grounded bibliographic extraction.\n",
       "### 1. Formatted Academic Citations",
-      `- **IEEE Style (Default):** "${cleanTitle}," \`${docName}\`, 2026.`,
-      `- **APA 7th Edition:** ${cleanTitle}. (2026). \`${docName}\`.`,
-      `- **MLA 9th Edition:** "${cleanTitle}." \`${docName}\`, 2026.`,
+      `- **IEEE Style (Default):** "${cleanTitle}," \`${docName}\`.`,
+      `- **APA 7th Edition:** ${cleanTitle}. (n.d.). \`${docName}\`.`,
+      `- **MLA 9th Edition:** "${cleanTitle}." \`${docName}\`.`,
       "\n### 2. BibTeX Entry",
       "```bibtex",
-      `@misc{${cleanKey}_2026,`,
+      `@misc{${cleanKey},`,
       `  title = "${cleanTitle}",`,
-      `  year = "2026",`,
       `  note = "Extracted from ${docName}"`,
       "}",
       "```",
       "\n### 3. Metadata Verification & Completeness",
       "- **Verified Fields Present in Evidence:** Title, Document Filename, Version Number, Ingestion Timestamp.",
-      "- **Missing / Unverified Fields:** Author list, Publication Venue, Volume/Issue, DOI, Page ranges (not stated in paper evidence and not fabricated).",
+      "- **Missing / Unverified Fields:** Author list, Publication Year, Publication Venue, Volume/Issue, DOI, Page ranges (not stated in paper evidence and not fabricated).",
       "- **Publication Status:** Extracted document record (unpublished project report or preprint format)."
     ].join('\n');
   }
 
   // Breakdown fallback
   return [
-    "> [!NOTE]\n> **AI-enhanced analysis is temporarily unavailable.** Showing a structured academic breakdown.\n",
+    "AI synthesis is temporarily unavailable — showing a structured academic breakdown.\n",
     "### 1. Paper Overview & Metadata",
     `- **Title:** ${cleanTitle}`,
     `- **Source File:** \`${docName}\``,

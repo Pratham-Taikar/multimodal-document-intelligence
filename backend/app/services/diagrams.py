@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set, Tuple
 
 
-_MERMAID_BLOCK_RE = re.compile(r"```mermaid\s*\n([\s\S]*?)```", re.IGNORECASE)
+_MERMAID_BLOCK_RE = re.compile(r"```mermaid(?:\s*\r?\n|\s+)([\s\S]*?)```", re.IGNORECASE)
 _DIRECTIVE_RE = re.compile(
     r"^\s*(flowchart\s+(?:TD|TB|BT|RL|LR)|flowchart|graph\s+(?:TD|TB|BT|RL|LR)|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap)\b",
     re.IGNORECASE,
@@ -216,11 +216,71 @@ def _repair_endpoint(part: str) -> str:
     return s
 
 
-def sanitize_mermaid_source(raw: str) -> str:
-    """Normalize Mermaid syntax, discard preamble chatter/headings, and quote labels safely."""
+def normalize_mermaid_block(raw: str) -> str:
+    """
+    Preserve existing newlines and split collapsed single-line Mermaid statements
+    (glued directive headers, semicolons, or back-to-back edges) onto separate lines
+    without breaking valid arrows, edge labels, or bracketed node labels.
+    """
     text = (raw or "").strip()
     text = re.sub(r"^```(?:mermaid)?\s*", "", text, flags=re.IGNORECASE)
     text = re.sub(r"```\s*$", "", text).strip()
+    if not text:
+        return ""
+
+    # Separate statements appended directly onto a flowchart/graph/other directive line
+    text = re.sub(
+        r"^(\s*(?:flowchart(?:\s+(?:TD|TB|BT|RL|LR))?|graph(?:\s+(?:TD|TB|BT|RL|LR))?|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap))\s+(?=\S)",
+        r"\1\n",
+        text,
+        count=1,
+        flags=re.IGNORECASE | re.MULTILINE,
+    )
+
+    dir_m = next(
+        (_DIRECTIVE_RE.match(ln.strip()) for ln in text.splitlines() if ln.strip() and _DIRECTIVE_RE.match(ln.strip())),
+        None,
+    )
+    is_flowchart_like = (not dir_m) or (dir_m.group(1).split()[0].lower() in ("flowchart", "graph"))
+
+    node_pat = r"(?:[A-Za-z_][A-Za-z0-9_]*(?:\s*(?:\(\[[^\]\n]*\]\)|\(\([^)\n]*\)\)|\[[^\]\n]*\]|\{[^}\n]*\}|\([^)\n]*\)))?)"
+    arrow_pat = r"(?:-->|==>|-\.->|---|->|→)"
+    collapsed_edge_re = re.compile(
+        rf"({arrow_pat}(?:\s*\|[^|\n]*\|)?\s*{node_pat})\s+(?=(?:subgraph\b|end\b|{node_pat}\s*{arrow_pat}))"
+    )
+
+    out_lines: List[str] = []
+    for raw_line in text.splitlines():
+        if not raw_line.strip():
+            continue
+        q_slots: List[str] = []
+
+        def _mask_q(qm: re.Match[str]) -> str:
+            tok = f"QSLOT{len(q_slots)}END"
+            q_slots.append(qm.group(0))
+            return tok
+
+        masked = _QUOTED_STR_RE.sub(_mask_q, raw_line)
+        semi_parts = [p for p in re.split(r"\s*;\s*", masked) if p.strip()]
+        for seg in semi_parts:
+            cur = seg
+            if is_flowchart_like:
+                while True:
+                    nxt = collapsed_edge_re.sub(r"\1\n", cur)
+                    if nxt == cur:
+                        break
+                    cur = nxt
+            for sub in cur.splitlines():
+                restored = re.sub(r"QSLOT(\d+)END", lambda m: q_slots[int(m.group(1))], sub)
+                if restored.strip():
+                    out_lines.append(restored.strip())
+
+    return "\n".join(out_lines)
+
+
+def sanitize_mermaid_source(raw: str) -> str:
+    """Normalize Mermaid syntax, discard preamble chatter/headings, and quote labels safely."""
+    text = normalize_mermaid_block(raw)
 
     raw_lines = text.splitlines()
 
@@ -296,11 +356,12 @@ def sanitize_mermaid_source(raw: str) -> str:
             continue
 
         # Normalize unicode arrows and broken/multi-dash arrows without mangling -->, ==>, -.->
-        s = s.replace("→", " --> ")
-        s = re.sub(r"-\s*-(?:\s*-)*>", " --> ", s)
-        s = re.sub(r"-\s*-->", " --> ", s)
-        s = re.sub(r"--+>", " --> ", s)
-        s = re.sub(r"(?<![-=.])->(?![->])", " --> ", s)
+        s = re.sub(r"\s*→\s*", " --> ", s)
+        s = re.sub(r"\s*-\s+-(?:\s*-)*>\s*", " --> ", s)
+        s = re.sub(r"\s*-\s*-->\s*", " --> ", s)
+        s = re.sub(r"\s*---+>\s*", " --> ", s)
+        s = re.sub(r"\s*(?<![-=.])->(?![->])\s*", " --> ", s)
+        s = re.sub(r"[ \t]+(-->|==>|-\.->)[ \t]+", r" \1 ", s)
         s = re.sub(r";\s*$", "", s)
 
         # Style / class / linkstyle directives pass through

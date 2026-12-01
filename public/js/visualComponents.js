@@ -375,6 +375,268 @@
         `;
     }
 
+    let diaSvgEl = null;
+    let diaRawCode = "";
+    let diaScale = 1;
+    let diaTx = 0;
+    let diaTy = 0;
+    let diaDragging = false;
+    let diaStartX = 0;
+    let diaStartY = 0;
+    let diaKeyBound = false;
+
+    const DIA_MIN_SCALE = 0.25;
+    const DIA_MAX_SCALE = 4.0;
+    const DIA_ZOOM_STEP = 0.2;
+
+    function applyDiaTransform() {
+        const canvas = document.getElementById("dia-canvas");
+        if (canvas && canvas.style) {
+            canvas.style.transformOrigin = "0 0";
+            canvas.style.transform = `translate(${diaTx}px, ${diaTy}px) scale(${diaScale})`;
+        }
+        const readout = document.getElementById("dia-zoom-readout");
+        if (readout) {
+            readout.innerText = `${Math.round(diaScale * 100)}%`;
+        }
+    }
+
+    function diaSetScale(nextScale) {
+        const clamped = Math.max(DIA_MIN_SCALE, Math.min(DIA_MAX_SCALE, Number(nextScale) || 1));
+        diaScale = Math.round(clamped * 100) / 100;
+        applyDiaTransform();
+    }
+
+    function diaZoomIn() {
+        diaSetScale(diaScale + DIA_ZOOM_STEP);
+    }
+
+    function diaZoomOut() {
+        diaSetScale(diaScale - DIA_ZOOM_STEP);
+    }
+
+    function diaResetZoom() {
+        diaScale = 1;
+        diaTx = 0;
+        diaTy = 0;
+        applyDiaTransform();
+    }
+
+    function getDiaSvgDimensions(svgEl) {
+        if (!svgEl) return { width: 0, height: 0 };
+        const vb = svgEl.viewBox && svgEl.viewBox.baseVal ? svgEl.viewBox.baseVal : null;
+        if (vb && vb.width > 0 && vb.height > 0) {
+            return { width: vb.width, height: vb.height };
+        }
+        const vbAttr = typeof svgEl.getAttribute === "function" ? svgEl.getAttribute("viewBox") : null;
+        if (vbAttr) {
+            const parts = String(vbAttr).trim().split(/[\s,]+/).map(Number);
+            if (parts.length === 4 && Number.isFinite(parts[2]) && parts[2] > 0 && Number.isFinite(parts[3]) && parts[3] > 0) {
+                return { width: parts[2], height: parts[3] };
+            }
+        }
+        const attrW = parseFloat(svgEl.getAttribute?.("width"));
+        const attrH = parseFloat(svgEl.getAttribute?.("height"));
+        const svgRect = typeof svgEl.getBoundingClientRect === "function"
+            ? svgEl.getBoundingClientRect()
+            : { width: 0, height: 0 };
+        return {
+            width: Number.isFinite(attrW) && attrW > 0 ? attrW : (svgRect.width || 0),
+            height: Number.isFinite(attrH) && attrH > 0 ? attrH : (svgRect.height || 0),
+        };
+    }
+
+    function diaFitToScreen() {
+        const viewport = document.getElementById("dia-viewport");
+        if (!viewport || !diaSvgEl) {
+            diaResetZoom();
+            return;
+        }
+
+        const vpRect = typeof viewport.getBoundingClientRect === "function"
+            ? viewport.getBoundingClientRect()
+            : { width: 0, height: 0 };
+        const vw = viewport.clientWidth || vpRect.width || 0;
+        const vh = viewport.clientHeight || vpRect.height || 0;
+
+        const { width: svgW, height: svgH } = getDiaSvgDimensions(diaSvgEl);
+
+        if (vw <= 0 || vh <= 0 || svgW <= 0 || svgH <= 0) {
+            diaResetZoom();
+            return;
+        }
+
+        const pad = 32;
+        const availW = Math.max(100, vw - pad);
+        const availH = Math.max(100, vh - pad);
+        const rawScale = Math.min(availW / svgW, availH / svgH);
+        const fitScale = Math.max(DIA_MIN_SCALE, Math.min(2.5, Math.round(rawScale * 100) / 100));
+
+        diaScale = fitScale;
+        diaTx = Math.max(0, Math.round((vw - svgW * diaScale) / 2));
+        diaTy = Math.max(0, Math.round((vh - svgH * diaScale) / 2));
+        applyDiaTransform();
+    }
+
+    function copyDiagramCode() {
+        const text = diaRawCode || "";
+        if (!text) {
+            if (typeof global.showToast === "function") {
+                global.showToast("No Mermaid source code available to copy.", "info");
+            }
+            return;
+        }
+        const btn = document.getElementById("dia-copy-code-btn");
+        const markCopied = () => {
+            if (btn) {
+                const origHtml = btn.getAttribute("data-orig-html") || btn.innerHTML;
+                if (!btn.getAttribute("data-orig-html")) {
+                    btn.setAttribute("data-orig-html", origHtml);
+                }
+                btn.innerHTML = `<i class="fa-solid fa-check text-emerald-400"></i><span>Copied!</span>`;
+                setTimeout(() => {
+                    btn.innerHTML = origHtml;
+                }, 1500);
+            }
+            if (typeof global.showToast === "function") {
+                global.showToast("Mermaid code copied to clipboard", "success");
+            }
+        };
+        if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+            Promise.resolve(navigator.clipboard.writeText(text)).then(markCopied).catch(() => {});
+        }
+    }
+
+    function ensureDiagramInspectorModal() {
+        let modal = document.getElementById("diagramInspectorModal");
+        if (modal) return modal;
+
+        modal = document.createElement("div");
+        modal.id = "diagramInspectorModal";
+        modal.className = "hidden fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4";
+        modal.innerHTML = `
+            <div class="w-full max-w-6xl h-[88vh] bg-[#0b0f19] border border-slate-800 rounded-2xl shadow-2xl overflow-hidden flex flex-col">
+                <div class="px-4 sm:px-6 py-3 bg-slate-900/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                    <div class="flex items-center gap-2.5">
+                        <div class="w-8 h-8 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center text-xs">
+                            <i class="fa-solid fa-diagram-project"></i>
+                        </div>
+                        <div>
+                            <h3 class="text-sm font-bold text-white tracking-tight">Interactive Diagram Inspector</h3>
+                            <p class="text-[11px] text-slate-400 font-mono">Drag to pan · Shortcuts: + / - zoom, 0 reset, F fit, Esc close</p>
+                        </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                        <button type="button" id="dia-zoom-out-btn" title="Zoom Out (-)"
+                            class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-mono flex items-center gap-1 transition-colors">
+                            <span>−</span>
+                        </button>
+                        <span id="dia-zoom-readout" class="min-w-[52px] text-center px-2 py-1 rounded-lg bg-slate-950 border border-slate-800 text-xs font-mono font-semibold text-indigo-300">100%</span>
+                        <button type="button" id="dia-zoom-in-btn" title="Zoom In (+)"
+                            class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-mono flex items-center gap-1 transition-colors">
+                            <span>+</span>
+                        </button>
+                        <button type="button" id="dia-reset-btn" title="Reset Zoom 1:1 (0)"
+                            class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold transition-colors">
+                            Reset
+                        </button>
+                        <button type="button" id="dia-fit-btn" title="Fit to Screen (F)"
+                            class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1 transition-colors">
+                            <i class="fa-solid fa-compress text-[11px]"></i>
+                            <span>Fit</span>
+                        </button>
+                        <button type="button" id="dia-copy-code-btn" title="Copy Mermaid Code"
+                            class="px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 text-xs font-semibold flex items-center gap-1.5 transition-colors">
+                            <i class="fa-regular fa-copy text-[11px]"></i>
+                            <span>Copy Code</span>
+                        </button>
+                        <button type="button" id="dia-close-btn" title="Close (Esc)" aria-label="Close"
+                            class="w-8 h-8 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center transition-colors ml-1">
+                            <i class="fa-solid fa-xmark text-sm"></i>
+                        </button>
+                    </div>
+                </div>
+                <div id="dia-viewport" class="relative flex-1 overflow-hidden bg-[#080c14] cursor-grab select-none">
+                    <div id="dia-canvas" class="absolute top-0 left-0" style="transform-origin: 0 0;"></div>
+                </div>
+            </div>
+        `;
+
+        if (document.body && typeof document.body.appendChild === "function") {
+            document.body.appendChild(modal);
+        }
+
+        const zoomInBtn = modal.querySelector?.("#dia-zoom-in-btn") || document.getElementById("dia-zoom-in-btn");
+        const zoomOutBtn = modal.querySelector?.("#dia-zoom-out-btn") || document.getElementById("dia-zoom-out-btn");
+        const resetBtn = modal.querySelector?.("#dia-reset-btn") || document.getElementById("dia-reset-btn");
+        const fitBtn = modal.querySelector?.("#dia-fit-btn") || document.getElementById("dia-fit-btn");
+        const copyBtn = modal.querySelector?.("#dia-copy-code-btn") || document.getElementById("dia-copy-code-btn");
+        const closeBtn = modal.querySelector?.("#dia-close-btn") || document.getElementById("dia-close-btn");
+        const viewport = modal.querySelector?.("#dia-viewport") || document.getElementById("dia-viewport");
+
+        if (zoomInBtn) zoomInBtn.addEventListener("click", diaZoomIn);
+        if (zoomOutBtn) zoomOutBtn.addEventListener("click", diaZoomOut);
+        if (resetBtn) resetBtn.addEventListener("click", diaResetZoom);
+        if (fitBtn) fitBtn.addEventListener("click", diaFitToScreen);
+        if (copyBtn) copyBtn.addEventListener("click", copyDiagramCode);
+        if (closeBtn) closeBtn.addEventListener("click", closeDiagramInspector);
+
+        modal.addEventListener("click", (e) => {
+            if (e.target === modal) closeDiagramInspector();
+        });
+
+        // Drag-to-pan on #dia-viewport (mouse-wheel zoom intentionally omitted so scrolling does not zoom)
+        if (viewport) {
+            viewport.addEventListener("mousedown", (e) => {
+                if (e.button !== undefined && e.button !== 0) return;
+                diaDragging = true;
+                diaStartX = (e.clientX || 0) - diaTx;
+                diaStartY = (e.clientY || 0) - diaTy;
+                if (viewport.style) viewport.style.cursor = "grabbing";
+            });
+        }
+
+        if (!diaKeyBound && typeof document.addEventListener === "function") {
+            diaKeyBound = true;
+            document.addEventListener("mousemove", (e) => {
+                if (!diaDragging) return;
+                diaTx = (e.clientX || 0) - diaStartX;
+                diaTy = (e.clientY || 0) - diaStartY;
+                applyDiaTransform();
+            });
+            document.addEventListener("mouseup", () => {
+                if (!diaDragging) return;
+                diaDragging = false;
+                const vp = document.getElementById("dia-viewport");
+                if (vp && vp.style) vp.style.cursor = "grab";
+            });
+            document.addEventListener("keydown", (e) => {
+                const activeModal = document.getElementById("diagramInspectorModal");
+                if (!activeModal || activeModal.classList.contains("hidden")) return;
+                const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+                if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+                if (e.key === "Escape") {
+                    closeDiagramInspector();
+                } else if (e.key === "+" || e.key === "=") {
+                    if (typeof e.preventDefault === "function") e.preventDefault();
+                    diaZoomIn();
+                } else if (e.key === "-" || e.key === "_") {
+                    if (typeof e.preventDefault === "function") e.preventDefault();
+                    diaZoomOut();
+                } else if (e.key === "0") {
+                    if (typeof e.preventDefault === "function") e.preventDefault();
+                    diaResetZoom();
+                } else if (e.key === "f" || e.key === "F") {
+                    if (typeof e.preventDefault === "function") e.preventDefault();
+                    diaFitToScreen();
+                }
+            });
+        }
+
+        return modal;
+    }
+
     function openDiagramInspector(sourceElOrSvg) {
         if (!sourceElOrSvg) return;
         let svg = null;
@@ -384,7 +646,7 @@
             svg = sourceElOrSvg;
             const parentTarget = svg.closest(".mermaid-target") || svg.closest(".mermaid-diagram-card");
             rawCode = parentTarget?.getAttribute("data-mermaid-code") || "";
-        } else if (sourceElOrSvg instanceof HTMLElement) {
+        } else if ((typeof HTMLElement !== "undefined" && sourceElOrSvg instanceof HTMLElement) || typeof sourceElOrSvg.querySelector === "function") {
             svg = sourceElOrSvg.querySelector("svg");
             rawCode = sourceElOrSvg.getAttribute("data-mermaid-code") ||
                 sourceElOrSvg.querySelector(".mermaid-target")?.getAttribute("data-mermaid-code") ||
@@ -402,23 +664,42 @@
         if (!canvas) return;
 
         canvas.innerHTML = "";
+        if (canvas.style) {
+            canvas.style.transformOrigin = "0 0";
+        }
         const clone = svg.cloneNode(true);
         clone.removeAttribute("style");
         clone.style.display = "block";
+        clone.style.maxWidth = "none";
         clone.style.pointerEvents = "auto";
+
+        const naturalDims = getDiaSvgDimensions(svg);
+        if (naturalDims.width > 0 && naturalDims.height > 0) {
+            if (typeof clone.setAttribute === "function") {
+                clone.setAttribute("width", String(naturalDims.width));
+                clone.setAttribute("height", String(naturalDims.height));
+            }
+            clone.style.width = `${naturalDims.width}px`;
+            clone.style.height = `${naturalDims.height}px`;
+        }
         canvas.appendChild(clone);
 
         diaSvgEl = clone;
         diaRawCode = rawCode;
+        diaResetZoom();
 
+        // Unhide modal BEFORE measuring #dia-viewport dimensions in requestAnimationFrame
         modal.classList.remove("hidden");
-        // Center and fit nicely initially
-        setTimeout(() => {
+        const scheduleFit = typeof global.requestAnimationFrame === "function"
+            ? global.requestAnimationFrame.bind(global)
+            : (fn) => setTimeout(fn, 0);
+        scheduleFit(() => {
             diaFitToScreen();
-        }, 30);
+        });
     }
 
     function closeDiagramInspector() {
+        diaDragging = false;
         const modal = document.getElementById("diagramInspectorModal");
         if (modal) modal.classList.add("hidden");
     }
@@ -437,6 +718,8 @@
         formatLocator,
         openDiagramInspector,
         closeDiagramInspector,
+        diaZoomIn,
+        diaZoomOut,
         diaResetZoom,
         diaFitToScreen,
     };

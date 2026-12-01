@@ -45,12 +45,10 @@
                 <span id="library-count-badge" class="text-[11px] font-mono px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">0</span>
             </div>
 
-            <!-- Dropzone -->
+            <!-- Compact Dropzone -->
             <div id="research-dropzone" onclick="document.getElementById('global-paper-upload-input').click()"
-                class="my-3 border-2 border-dashed border-slate-700/80 hover:border-violet-500 rounded-xl p-4 text-center cursor-pointer transition-colors bg-[#0b0f19]/60 group">
-                <i class="fa-solid fa-file-arrow-up text-violet-400 text-xl mb-1 group-hover:scale-110 transition-transform"></i>
-                <p class="text-xs font-bold text-white">Drop PDF, DOCX, PPTX, or Image</p>
-                <p class="text-[10px] text-slate-400 mt-0.5">OCR + Multimodal Visual Extraction</p>
+                class="my-3 border border-dashed border-slate-700/80 hover:border-violet-500 rounded-xl px-3 py-2.5 text-center cursor-pointer transition-colors bg-[#0b0f19]/60">
+                <p class="text-[11px] font-medium text-slate-300"><i class="fa-solid fa-file-arrow-up text-violet-400 mr-1.5"></i>Drop PDF, DOCX, PPTX, or Image here</p>
             </div>
 
             <!-- Paper List -->
@@ -67,13 +65,9 @@
                     <i class="fa-solid fa-microscope"></i>
                 </div>
                 <h2 class="text-lg font-bold text-white">Select or Upload a Research Paper</h2>
-                <p class="text-xs text-slate-400 max-w-md mx-auto mt-1.5 mb-6 leading-relaxed">
-                    Every uploaded paper is versioned, parsed with native + CPU OCR extraction, and stored with visual figure/page assets and persistent analysis revisions.
+                <p class="text-xs text-slate-400 max-w-md mx-auto mt-1.5 leading-relaxed">
+                    Use <strong>Upload Research Paper</strong> above to add a paper. Every paper is versioned, OCR-indexed, and persisted with analysis revisions.
                 </p>
-                <button type="button" onclick="document.getElementById('global-paper-upload-input').click()"
-                    class="px-5 py-2.5 rounded-xl bg-gradient-to-r from-violet-500 to-indigo-600 hover:from-violet-600 hover:to-indigo-700 text-white font-semibold text-xs shadow-lg shadow-violet-500/25">
-                    Upload Your First Paper
-                </button>
             </div>
 
             <!-- Active Paper Workspace -->
@@ -139,21 +133,36 @@
 
                 <!-- Sub-Tab 1: Persisted Analyses -->
                 <div id="rsub-panel-analysis" class="bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
-                    <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                        <div class="flex flex-wrap items-center gap-1.5 bg-[#0b0f19] p-1.5 rounded-xl border border-slate-800">
+                    <div class="flex flex-wrap items-center justify-between gap-2.5 pb-4 border-b border-slate-800/80">
+                        <div class="flex flex-wrap items-center gap-1 bg-[#0b0f19] p-1 rounded-xl border border-slate-800">
                             <button type="button" onclick="openAnalysisMode('breakdown', false)" id="rmode-breakdown" class="rmode-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white">Paper Breakdown</button>
                             <button type="button" onclick="openAnalysisMode('methodology', false)" id="rmode-methodology" class="rmode-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">Methodology</button>
                             <button type="button" onclick="openAnalysisMode('critique', false)" id="rmode-critique" class="rmode-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">Peer Critique</button>
                             <button type="button" onclick="openAnalysisMode('citations', false)" id="rmode-citations" class="rmode-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">Citations / BibTeX</button>
                         </div>
 
-                        <div class="flex items-center gap-2">
+                        <div class="flex flex-wrap items-center gap-1.5">
                             <select id="analysis-history-select" onchange="reopenSelectedRevision(this.value)"
                                 class="bg-[#0b0f19] border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200 font-mono">
-                                <option value="">Analysis Revisions</option>
+                                <option value="">Revision</option>
                             </select>
-                            <button type="button" onclick="openAnalysisMode(activeAnalysisMode, true)"
-                                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5">
+                            <button type="button" id="analysis-copy-btn" onclick="copyActiveAnalysis()" disabled
+                                class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors" title="Copy analysis Markdown">
+                                <i class="fa-regular fa-copy text-[11px]"></i>
+                                <span>Copy</span>
+                            </button>
+                            <button type="button" id="analysis-download-md-btn" onclick="downloadActiveAnalysisMd()" disabled
+                                class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-colors" title="Download Markdown (.md)">
+                                <i class="fa-solid fa-download text-[11px]"></i>
+                                <span>Download .md</span>
+                            </button>
+                            <button type="button" id="analysis-download-bib-btn" onclick="downloadActiveBibtex()"
+                                class="hidden px-2.5 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 text-xs font-semibold flex items-center gap-1.5 transition-colors" title="Download BibTeX (.bib)">
+                                <i class="fa-solid fa-file-code text-[11px]"></i>
+                                <span>Download .bib</span>
+                            </button>
+                            <button type="button" id="analysis-regenerate-btn" onclick="openAnalysisMode(activeAnalysisMode, true)"
+                                class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-all" title="Regenerate analysis">
                                 <i class="fa-solid fa-arrows-rotate text-[11px]"></i>
                                 <span>Regenerate</span>
                             </button>
@@ -167,6 +176,17 @@
 
                 <!-- Sub-Tab 2: Multimodal Visual Q&A Scoped to Active Paper -->
                 <div id="rsub-panel-qa" class="hidden bg-slate-900/80 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4">
+                    <div class="flex items-center justify-between gap-2 pb-3 border-b border-slate-800/80">
+                        <div class="flex items-center gap-2 text-xs text-slate-300 font-semibold">
+                            <i class="fa-solid fa-comments text-violet-400"></i>
+                            <span>Persisted Visual &amp; Evidence Q&amp;A</span>
+                        </div>
+                        <button type="button" id="btn-clear-qa-thread" onclick="clearActiveQaThread()"
+                            class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 border border-slate-700 hover:border-rose-500/40 text-[11px] font-semibold flex items-center gap-1.5 transition-colors">
+                            <i class="fa-regular fa-trash-can text-[10px]"></i>
+                            <span>Clear Thread</span>
+                        </button>
+                    </div>
                     <div id="research-qa-messages" class="space-y-4 max-h-[520px] overflow-y-auto pr-1">
                         <div class="text-xs text-slate-400 text-center py-8">
                             Ask specific questions about the paper's text, tables, scanned pages, or architecture diagrams (e.g., <em>"Explain the architecture diagram on page 3"</em>).

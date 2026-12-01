@@ -13,6 +13,15 @@ from app.api.v1.router import api_router
 async def lifespan(app: FastAPI):
     """Application lifespan events (startup and graceful shutdown)."""
     logger.info(f"Starting {settings.APP_NAME} in [{settings.APP_ENV}] mode...")
+    try:
+        from app.db.base import Base
+        from app.db.session import engine
+        import app.models.entities  # noqa: F401
+
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+    except Exception as exc:
+        logger.warning(f"Startup schema sync skipped: {exc}")
     yield
     logger.info(f"Shutting down {settings.APP_NAME}...")
 

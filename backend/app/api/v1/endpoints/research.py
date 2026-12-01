@@ -18,10 +18,14 @@ from app.models.entities import Document, DocumentVersion, User
 from app.schemas.domain import (
     DocumentRead,
     DocumentStatusRead,
+    RAGQueryResponse,
     ResearchAnalysisRead,
     ResearchAnalysisRequest,
     ResearchPaperDetailRead,
     ResearchPaperSummaryRead,
+    ResearchQACreateRequest,
+    ResearchQAMessageRead,
+    ResearchQATurnResponse,
     ValidatedCitationRead,
     VisualAssetRead,
 )
@@ -366,4 +370,118 @@ async def reopen_research_analysis(
     visuals = research_service._visual_dtos_from_assets(doc, assets[:4])
     await session.commit()
     return _to_analysis_read(analysis, was_cached=True, citations=citations, visual_assets=visuals)
+
+
+@router.get("/papers/{document_id}/qa", response_model=List[ResearchQAMessageRead])
+async def get_research_qa_history(
+    document_id: uuid.UUID,
+    version_id: Optional[uuid.UUID] = Query(None),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """List persisted Q&A history strictly scoped to (user, document, version)."""
+    msgs = await research_service.list_qa_messages(
+        session,
+        user_id=user.id,
+        document_id=document_id,
+        document_version_id=version_id,
+    )
+    return msgs
+
+
+@router.post("/papers/{document_id}/qa", response_model=ResearchQATurnResponse)
+async def post_research_qa_turn(
+    document_id: uuid.UUID,
+    payload: ResearchQACreateRequest,
+    user: User = Depends(get_current_user),
+    ai_keys: Dict[str, Optional[str]] = Depends(get_request_ai_keys),
+    session: AsyncSession = Depends(get_db),
+):
+    """Answer and persist a Visual Q&A turn for a research paper version."""
+    user_msg, assistant_msg, rag_res = await research_service.create_qa_turn(
+        session,
+        user_id=user.id,
+        document_id=document_id,
+        query=payload.query,
+        document_version_id=payload.document_version_id,
+        conversation=payload.conversation,
+        gemini_api_key=ai_keys.get("gemini_api_key"),
+        groq_api_key=ai_keys.get("groq_api_key"),
+    )
+    rag_resp = RAGQueryResponse(
+        answer=rag_res.answer,
+        confidence=rag_res.confidence,
+        insufficient_evidence=rag_res.insufficient_evidence,
+        citations=[
+            ValidatedCitationRead(
+                evidence_id=c.evidence_id,
+                document_id=c.document_id,
+                document_version_id=c.document_version_id,
+                filename=c.filename,
+                page_number=c.page_number,
+                slide_number=c.slide_number,
+                element_id=c.element_id,
+                element_type=c.element_type,
+                source_origin=c.source_origin,
+                bounding_box=c.bounding_box,
+                excerpt=c.excerpt,
+                score=c.score,
+                visual_asset_id=c.visual_asset_id,
+                visual_asset_url=c.visual_asset_url,
+                citation_tag=c.citation_tag,
+                validation_status=c.validation_status,
+            )
+            for c in rag_res.citations
+        ],
+        visual_assets=[
+            VisualAssetRead(
+                id=v.asset_id,
+                document_id=v.document_id,
+                document_version_id=v.document_version_id,
+                document_filename=v.document_filename,
+                asset_type=v.asset_type,
+                page_number=v.page_number,
+                slide_number=v.slide_number,
+                width=v.width,
+                height=v.height,
+                bounding_box=v.bounding_box,
+                caption=v.caption,
+                ocr_text=v.ocr_text,
+                mime_type=v.mime_type,
+                url=v.url,
+            )
+            for v in rag_res.visual_assets
+        ],
+        rejected_citations=rag_res.rejected_citations,
+        provider=rag_res.provider,
+        model=rag_res.model,
+        is_visual_query=rag_res.is_visual_query,
+        explainable_citation=(
+            rag_res.explainable_citation.to_dict()
+            if hasattr(rag_res.explainable_citation, "to_dict")
+            else rag_res.explainable_citation
+        ),
+    )
+    return ResearchQATurnResponse(
+        user_message=user_msg,
+        assistant_message=assistant_msg,
+        rag_result=rag_resp,
+    )
+
+
+@router.delete("/papers/{document_id}/qa")
+async def delete_research_qa_history(
+    document_id: uuid.UUID,
+    version_id: Optional[uuid.UUID] = Query(None),
+    user: User = Depends(get_current_user),
+    session: AsyncSession = Depends(get_db),
+):
+    """Clear persisted Q&A history for the active (user, document, version)."""
+    deleted = await research_service.clear_qa_messages(
+        session,
+        user_id=user.id,
+        document_id=document_id,
+        document_version_id=version_id,
+    )
+    return {"deleted": deleted}
 

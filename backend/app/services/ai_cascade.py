@@ -65,33 +65,75 @@ class AICascadeService:
         groq_keys = _split_keys(groq_api_key, settings.GROQ_API_KEYS, settings.GROQ_API_KEY)
         openrouter_keys = _split_keys(settings.OPENROUTER_API_KEY)
 
-        order = self._provider_order()
+        import time
 
-        async with httpx.AsyncClient(timeout=timeout_seconds) as client:
+        order = self._provider_order()
+        per_attempt_timeout = min(float(timeout_seconds), 20.0)
+        deadline = time.monotonic() + max(float(timeout_seconds), per_attempt_timeout)
+
+        async with httpx.AsyncClient(timeout=per_attempt_timeout) as client:
             for provider in order:
+                if time.monotonic() >= deadline:
+                    break
                 if provider == "gemini":
                     if not gemini_keys:
                         continue
-                    model = settings.GEMINI_VISION_MODEL if has_images else settings.GEMINI_MODEL
-                    for idx, key in enumerate(gemini_keys):
-                        try:
-                            text = await self._call_gemini(client, key, model, prompt, images=images)
-                            if text:
-                                return AIResponse(text=text, provider="gemini", model=model)
-                        except Exception as exc:
-                            errors.append(f"gemini[key#{idx+1}]: {type(exc).__name__}")
-                            logger.warning(f"Gemini key#{idx+1} failed: {exc}")
+                    primary_model = settings.GEMINI_VISION_MODEL if has_images else settings.GEMINI_MODEL
+                    gemini_models: List[str] = []
+                    for candidate in (
+                        "gemini-3.1-flash-lite",
+                        "gemini-3-flash-preview",
+                        primary_model,
+                        "gemini-flash-latest",
+                        "gemini-2.5-flash",
+                    ):
+                        if candidate and candidate not in gemini_models:
+                            gemini_models.append(candidate)
+
+                    for m_idx, model in enumerate(gemini_models):
+                        if time.monotonic() >= deadline:
+                            break
+                        retries = 1 if m_idx == 0 and settings.AI_MAX_RETRIES > 0 else 0
+                        for idx, key in enumerate(gemini_keys):
+                            try:
+                                text = await self._call_gemini(
+                                    client, key, model, prompt, images=images, max_retries=retries
+                                )
+                                if text:
+                                    return AIResponse(text=text, provider="gemini", model=model)
+                            except Exception as exc:
+                                errors.append(f"gemini[{model}|key#{idx+1}]: {type(exc).__name__}")
+                                logger.warning(f"Gemini {model} key#{idx+1} failed: {type(exc).__name__}")
 
                 elif provider == "groq":
                     if not groq_keys:
                         continue
-                    # If images are provided, try Groq vision model first, then text fallback
-                    models_to_try = (
-                        [settings.GROQ_VISION_MODEL, settings.GROQ_MODEL]
+                    # If images are provided, try Groq vision model first, then healthy text fallbacks
+                    raw_models = (
+                        [
+                            settings.GROQ_VISION_MODEL,
+                            settings.GROQ_MODEL,
+                            "llama-3.3-70b-versatile",
+                            "openai/gpt-oss-120b",
+                            "openai/gpt-oss-20b",
+                            "qwen/qwen3.8-27b",
+                        ]
                         if has_images
-                        else [settings.GROQ_MODEL, "llama-3.3-70b-versatile"]
+                        else [
+                            settings.GROQ_MODEL,
+                            "llama-3.3-70b-versatile",
+                            "openai/gpt-oss-120b",
+                            "openai/gpt-oss-20b",
+                            "qwen/qwen3.8-27b",
+                        ]
                     )
+                    models_to_try: List[str] = []
+                    for m in raw_models:
+                        if m and m not in models_to_try:
+                            models_to_try.append(m)
                     for model in models_to_try:
+                        if time.monotonic() >= deadline:
+                            break
                         use_images = images if (has_images and "vision" in model.lower()) else None
                         for idx, key in enumerate(groq_keys):
                             try:
@@ -107,7 +149,7 @@ class AICascadeService:
                                     return AIResponse(text=text, provider="groq", model=model)
                             except Exception as exc:
                                 errors.append(f"groq[{model}]: {type(exc).__name__}")
-                                logger.warning(f"Groq {model} failed: {exc}")
+                                logger.warning(f"Groq {model} failed: {type(exc).__name__}")
 
                 elif provider == "openrouter":
                     if not openrouter_keys:
@@ -157,6 +199,7 @@ class AICascadeService:
         model: str,
         prompt: str,
         images: Optional[Sequence[Dict[str, Any]]] = None,
+        max_retries: Optional[int] = None,
     ) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         parts: List[Dict[str, Any]] = [{"text": prompt}]
@@ -172,9 +215,11 @@ class AICascadeService:
                     }
                 )
         payload = {"contents": [{"parts": parts}]}
-        for attempt in range(settings.AI_MAX_RETRIES + 1):
-            resp = await client.post(url, params={"key": api_key}, json=payload)
-            if resp.status_code in (429, 500, 502, 503) and attempt < settings.AI_MAX_RETRIES:
+        headers = {"Content-Type": "application/json", "x-goog-api-key": api_key}
+        retries = settings.AI_MAX_RETRIES if max_retries is None else max_retries
+        for attempt in range(retries + 1):
+            resp = await client.post(url, headers=headers, json=payload)
+            if resp.status_code in (429, 500, 502, 503) and attempt < retries:
                 await asyncio.sleep((settings.AI_RETRY_BASE_DELAY_MS / 1000.0) * (attempt + 1))
                 continue
             resp.raise_for_status()

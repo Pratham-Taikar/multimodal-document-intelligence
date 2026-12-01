@@ -45,6 +45,7 @@ async def get_visual_asset_content(
 async def download_document_file(
     document_id: uuid.UUID,
     version_number: int | None = None,
+    download: bool = False,
     user: User = Depends(get_current_user),
     session: AsyncSession = Depends(get_db),
 ):
@@ -76,11 +77,13 @@ async def download_document_file(
     except FileNotFoundError:
         raise EntityNotFoundError("Original document file not found in storage")
 
+    safe_filename = (doc.original_filename or "document").replace('"', "").replace("\r", "").replace("\n", "")
+    disp_type = "attachment" if download else "inline"
     return Response(
         content=raw_bytes,
         media_type=doc.mime_type or "application/octet-stream",
         headers={
-            "Content-Disposition": f'inline; filename="{doc.original_filename}"',
+            "Content-Disposition": f'{disp_type}; filename="{safe_filename}"',
             "Cache-Control": "private, max-age=3600",
         },
     )

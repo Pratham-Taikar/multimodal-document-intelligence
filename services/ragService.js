@@ -679,8 +679,26 @@ CONVERSATION HISTORY:\n`;
     // If relevant chunks exist, return evidence fallback rather than raw error
     const chunks = await retrieveRelevantChunks(subjectId, userId, lastQuestion).catch(() => []);
     if (chunks && chunks.length > 0) {
+      const cleanSnippet = (raw) => String(raw || '')
+        .replace(/Embedded Visual\s*#\d+\s+in\s+[^:\n]+:\s*/gi, '')
+        .replace(/\[OCR_PAGE_\d+\]/gi, ' ')
+        .replace(/\*{3,}|={3,}|_{3,}|-{3,}/g, ' ')
+        .replace(/([a-z])\.([A-Z])/g, '$1. $2')
+        .replace(/,([A-Za-z])/g, ', $1')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const truncateAtBoundary = (txt, maxLen = 240) => {
+        if (!txt || txt.length <= maxLen) return txt || '';
+        const head = txt.slice(0, maxLen);
+        const minBreak = Math.floor(maxLen * 0.45);
+        const sentEnd = Math.max(head.lastIndexOf('. '), head.lastIndexOf('! '), head.lastIndexOf('? '));
+        if (sentEnd >= minBreak) return head.slice(0, sentEnd + 1).trim();
+        const sp = head.lastIndexOf(' ');
+        return sp > 0 ? `${head.slice(0, sp).replace(/[\s,;:\-]+$/, '')}…` : `${head}…`;
+      };
+
       let fallbackText = `AI synthesis is currently unavailable, but the following grounded notes were retrieved:\n\n` +
-        chunks.slice(0, 3).map((chunk, i) => `- **[Source ${i + 1}]** (${chunk.originalName}): ${chunk.content.substring(0, 240)}`).join('\n\n');
+        chunks.slice(0, 3).map((chunk, i) => `- **[Source ${i + 1}]** (${chunk.originalName}): ${truncateAtBoundary(cleanSnippet(chunk.content), 240)}`).join('\n\n');
       
       if (diagIntent.requiresDiagram) {
         const detDiag = generateDeterministicFallbackDiagram(lastQuestion, fallbackText, diagIntent.diagramKind);
@@ -693,7 +711,7 @@ CONVERSATION HISTORY:\n`;
         answer: fallbackText,
         confidence: 'Low',
         citations: chunks.slice(0, 3).map(c => ({ filename: c.originalName, chunkIndex: (c.chunkIndex || 0) + 1, score: '0.500' })),
-        evidence: chunks.slice(0, 3).map(c => ({ text: c.content.substring(0, 200), source: c.originalName, chunk: (c.chunkIndex || 0) + 1 }))
+        evidence: chunks.slice(0, 3).map(c => ({ text: truncateAtBoundary(cleanSnippet(c.content), 200), source: c.originalName, chunk: (c.chunkIndex || 0) + 1 }))
       };
     }
 
