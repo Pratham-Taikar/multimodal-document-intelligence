@@ -12,6 +12,9 @@ router.delete('/papers/:paperId', researchController.deletePaper);
 router.post('/papers/:paperId/analyses', researchController.runOrReopenAnalysis);
 router.post('/papers/:paperId/ask', researchController.askPaperQuestion);
 router.get('/analyses/:analysisId', researchController.reopenAnalysisById);
+router.get('/:documentId/qa', researchController.getPaperQaHistory);
+router.post('/:documentId/qa', researchController.postPaperQaTurn);
+router.delete('/:documentId/qa', researchController.clearPaperQaHistory);
 
 module.exports = router;
 

@@ -639,6 +639,7 @@ function renderMessages() {
         `;
     }).join('');
 
+    renderChatMathInContainer(typeof chatBox !== 'undefined' ? chatBox : document.getElementById('chat-box'));
     setTimeout(() => {
         window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'smooth' });
         triggerMermaid();
@@ -1276,6 +1277,82 @@ function escapeJs(str) {
     return String(str).replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '&quot;').replace(/\r?\n/g, '\\n');
 }
 
+function isChatCurrencySpan(inner) {
+    if (!inner || /^\s|\s$/.test(inner)) return true;
+    if (/^\d[\d,.kKmMbB%\s]*(?:\b(?:to|and|or|per|vs|for|from|in|of)\b|[–-])\s*$/i.test(inner)) return true;
+    if (/^\d/.test(inner) && /\s+[A-Za-z]{2,}/.test(inner) && !/[\\^_{}=+*\/<>()\[\]|]/.test(inner)) return true;
+    return false;
+}
+
+function protectChatMathExpressions(mdText) {
+    const codeTokens = [];
+    const mathTokens = [];
+    let masked = String(mdText || '');
+
+    masked = masked.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+        const token = `XAMNCODECAP${codeTokens.length}X`;
+        codeTokens.push({ token, raw: match });
+        return token;
+    });
+
+    const stashMath = (raw) => {
+        const token = `XAMNMATHCAP${mathTokens.length}X`;
+        mathTokens.push({ token, raw });
+        return token;
+    };
+
+    masked = masked.replace(/\$\$([\s\S]+?)\$\$/g, (m) => stashMath(m));
+    masked = masked.replace(/\\\[([\s\S]+?)\\\]/g, (m) => stashMath(m));
+    masked = masked.replace(/\\\(([\s\S]+?)\\\)/g, (m) => stashMath(m));
+    masked = masked.replace(/(?<!\\)\$([^\$\n]+?)(?<!\\)\$/g, (m, inner) => {
+        if (isChatCurrencySpan(inner)) return m;
+        return stashMath(m);
+    });
+
+    codeTokens.forEach(({ token, raw }) => {
+        masked = masked.replace(token, raw);
+    });
+
+    return { protectedText: masked, mathTokens };
+}
+
+function restoreChatMathTokens(html, mathTokens) {
+    if (!mathTokens || mathTokens.length === 0) return html;
+    let out = String(html || '');
+    const escapeMathHtml = (s) =>
+        String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    mathTokens.forEach(({ token, raw }) => {
+        out = out.split(token).join(escapeMathHtml(raw));
+    });
+    return out;
+}
+
+function renderChatMathInContainer(targetOrSelector) {
+    if (typeof document === 'undefined') return;
+    const root = typeof targetOrSelector === 'string'
+        ? document.querySelector(targetOrSelector)
+        : targetOrSelector;
+    if (!root) return;
+    const fn = typeof renderMathInElement === 'function'
+        ? renderMathInElement
+        : (typeof window !== 'undefined' && typeof window.renderMathInElement === 'function' ? window.renderMathInElement : null);
+    if (!fn) return;
+    try {
+        fn(root, {
+            delimiters: [
+                { left: '$$', right: '$$', display: true },
+                { left: '\\[', right: '\\]', display: true },
+                { left: '$', right: '$', display: false },
+                { left: '\\(', right: '\\)', display: false },
+            ],
+            throwOnError: false,
+            ignoredTags: ['script', 'noscript', 'style', 'textarea', 'pre', 'code'],
+        });
+    } catch (err) {
+        console.warn('KaTeX auto-render warning:', err);
+    }
+}
+
 function renderMarkdown(text) {
     if (!text) return '';
 
@@ -1284,28 +1361,20 @@ function renderMarkdown(text) {
     // 0. Remove trailing conversational filler & meta-talk
     cleaned = cleaned.replace(/(?:---\s*)?(?:Would you like to|Let me know if you would like|Feel free to ask if you want|Do you want me to|I hope this helps)[\s\S]*$/i, '').trim();
 
-    // 1. Normalize squashed separators and headings
+    // 1. Protect LaTeX/KaTeX math expressions BEFORE Markdown normalization & parsing
+    const { protectedText, mathTokens } = protectChatMathExpressions(cleaned);
+    cleaned = protectedText;
+
+    // 2. Normalize squashed separators and headings
     cleaned = cleaned.replace(/---\s*(#{1,6}\s+)/g, '\n\n---\n\n$1');
     cleaned = cleaned.replace(/([^\n])\s*(#{1,6}\s+)/g, '$1\n\n$2');
 
-    // 2. Ensure newlines before numbered list items or bullets if squashed inline
+    // 3. Ensure newlines before numbered list items or bullets if squashed inline
     cleaned = cleaned.replace(/([.!?])\s+([0-9]+\.\s+[A-Z])/g, '$1\n\n$2');
     cleaned = cleaned.replace(/([.!?])\s+([*•-]\s+[A-Z])/g, '$1\n\n$2');
 
-    // 3. Clean raw redundant hashtags
+    // 4. Clean raw redundant hashtags
     cleaned = cleaned.replace(/#{4,}/g, '###');
-
-    // 4. Clean messy raw LaTeX math artifacts
-    // Replace \text{...} with clean text
-    cleaned = cleaned.replace(/\\text\{([^{}]+)\}/g, '$1');
-    // Replace \frac{a}{b} with a / b
-    cleaned = cleaned.replace(/\\frac\{([^{}]+)\}\{([^{}]+)\}/g, '$1 / $2');
-    // Replace \times with ×, \ge with ≥, \le with ≤
-    cleaned = cleaned.replace(/\\times/g, '×').replace(/\\ge\b/g, '≥').replace(/\\le\b/g, '≤');
-
-    // 5. Handle LaTeX equations cleanly ($$math$$ and $math$)
-    cleaned = cleaned.replace(/\$\$([\s\S]+?)\$\$/g, '<div class="my-2.5 p-2.5 bg-slate-950/80 border border-slate-800 rounded-xl font-mono text-xs text-indigo-300 overflow-x-auto text-center shadow-inner">$1</div>');
-    cleaned = cleaned.replace(/\$([^\$\n]+?)\$/g, '<code class="font-mono text-xs text-indigo-300 bg-slate-800/80 px-1.5 py-0.5 rounded border border-slate-700/60">$1</code>');
 
     let html = '';
     if (typeof marked !== 'undefined') {
@@ -1321,6 +1390,9 @@ function renderMarkdown(text) {
     } else {
         html = escapeHtml(cleaned).replace(/\n/g, '<br>');
     }
+
+    // 5. Restore protected LaTeX math spans verbatim (HTML-escaped) for KaTeX auto-render
+    html = restoreChatMathTokens(html, mathTokens);
 
     // 6. Enhance Diagram callouts into modern dark cards ONLY if they contain real diagrams (filter out disclaimers)
     const isDisclaimer = (txt) => /no visual images|no diagrams? (?:were|are)? (?:embedded|present|found)|not embedded|not shown|while specific diagrams/i.test(txt);
@@ -1649,6 +1721,7 @@ function renderSummaryData(type, data) {
         </div>
     `;
 
+    renderChatMathInContainer(document.getElementById('summary-text-content'));
     triggerMermaid();
 }
 
@@ -2289,6 +2362,7 @@ function renderResearchData(mode, data) {
         </div>
     `;
 
+    renderChatMathInContainer(document.getElementById('research-markdown-content'));
     triggerMermaid();
 }
 

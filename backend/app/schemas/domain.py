@@ -470,6 +470,32 @@ class ResearchPaperDetailRead(SchemaBase):
     analyses: List[ResearchAnalysisRead] = []
 
 
+class ResearchQACreateRequest(SchemaBase):
+    query: str
+    document_version_id: Optional[uuid.UUID] = None
+    conversation: List[Dict[str, str]] = []
+
+
+class ResearchQAMessageRead(SchemaBase):
+    id: uuid.UUID
+    user_id: uuid.UUID
+    document_id: uuid.UUID
+    document_version_id: Optional[uuid.UUID] = None
+    role: str
+    content: str
+    citations_json: List[Dict[str, Any]] = []
+    visuals_json: List[Dict[str, Any]] = []
+    confidence: Optional[str] = None
+    is_fallback: bool = False
+    created_at: datetime
+
+
+class ResearchQATurnResponse(SchemaBase):
+    user_message: ResearchQAMessageRead
+    assistant_message: ResearchQAMessageRead
+    rag_result: RAGQueryResponse
+
+
 # --- Auth / Identity Bridge ---
 
 class UserSubjectSyncRequest(SchemaBase):

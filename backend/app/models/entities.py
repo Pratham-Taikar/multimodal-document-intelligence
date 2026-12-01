@@ -17,6 +17,7 @@ from sqlalchemy import (
     UniqueConstraint,
     CheckConstraint,
     Index,
+    func,
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB, TSVECTOR, ARRAY
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -756,4 +757,47 @@ class StudyActivity(Base):
             name="ck_activity_type",
         ),
         Index("ix_activities_user_subject_time", "user_id", "subject_id", "occurred_at"),
+    )
+
+
+class ResearchQAMessage(Base):
+    """Persisted Visual Q&A conversation turn scoped to a user, research paper, and version."""
+    __tablename__ = "research_qa_messages"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, default=uuid.uuid4
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    document_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("documents.id", ondelete="CASCADE"), nullable=False
+    )
+    document_version_id: Mapped[Optional[uuid.UUID]] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("document_versions.id", ondelete="CASCADE"), nullable=True
+    )
+    role: Mapped[str] = mapped_column(String(16), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    citations_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    visuals_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSONB, nullable=False, default=list)
+    confidence: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    is_fallback: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), default=utc_now, nullable=False
+    )
+
+    # Relationships
+    document: Mapped["Document"] = relationship("Document")
+    version: Mapped[Optional["DocumentVersion"]] = relationship("DocumentVersion")
+
+    __table_args__ = (
+        CheckConstraint("role IN ('user', 'assistant')", name="ck_research_qa_role"),
+        Index(
+            "ix_research_qa_user_doc_ver_created",
+            "user_id",
+            "document_id",
+            "document_version_id",
+            "created_at",
+        ),
+        Index("ix_research_qa_doc_created", "document_id", "created_at"),
     )

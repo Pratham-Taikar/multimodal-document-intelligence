@@ -409,3 +409,68 @@ async def test_syllabus_scope_isolation_excludes_assignments_and_handles_missing
     assert "Orphan" not in fdata["answer"]
     assert "All Colored?" in fdata["answer"]
 
+
+@pytest.mark.asyncio
+async def test_qa_fallback_strips_ocr_boilerplate_and_truncates_on_word_boundaries(
+    async_client: AsyncClient,
+    rag_users,
+    monkeypatch,
+):
+    from app.services.rag import clean_qa_snippet, truncate_at_boundary
+
+    raw_noisy = (
+        "Embedded Visual #1 in speech_paper.pdf: The synthesizer decouples pitch and timbre, "
+        "allowing flexible vocal articulation across multiple speakers while maintaining low latency "
+        "and natural prosody across long-form utterances without any abrupt spectral discontinuity in practice."
+    )
+    cleaned = clean_qa_snippet(raw_noisy)
+    assert "Embedded Visual #1" not in cleaned
+    truncated = truncate_at_boundary(cleaned, 120)
+    assert truncated.endswith((".", "…"))
+    # Ensure it did not cut mid-word (last token before ellipsis must be a complete word)
+    last_word = truncated.rstrip("….").split()[-1]
+    assert last_word in cleaned.split()
+
+    # End-to-end RAG query when ai_cascade fails returns word-boundary clean fallback
+    user_a, _ = rag_users
+    headers_a = {"X-User-Id": str(user_a.id)}
+    sub_res = await async_client.post(
+        "/api/v1/subjects",
+        json={"name": "Speech Synthesis"},
+        headers=headers_a,
+    )
+    assert sub_res.status_code == 201
+    subject_id = sub_res.json()["id"]
+
+    long_pdf = _pdf_with_pages([
+        "Embedded Visual #1 in speech.pdf: Neural speech synthesis decouples pitch and timbre, "
+        "allowing flexible vocal articulation across diverse speaker identities while preserving prosody, "
+        "intelligibility, and spectral continuity over extended multi-sentence acoustic synthesis benchmarks "
+        "under constrained CPU inference budgets."
+    ])
+    up_res = await async_client.post(
+        f"/api/v1/documents/{subject_id}/upload?async_mode=false",
+        files={"file": ("speech.pdf", io.BytesIO(long_pdf), "application/pdf")},
+        headers=headers_a,
+    )
+    assert up_res.status_code == 201
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("Simulated provider outage")
+
+    monkeypatch.setattr(ai_cascade, "generate", boom)
+
+    q_res = await async_client.post(
+        "/api/v1/rag/query",
+        json={"query": "How does neural speech synthesis work?", "subject_id": subject_id},
+        headers=headers_a,
+    )
+    assert q_res.status_code == 200
+    q_data = q_res.json()
+    assert q_data["provider"] == "evidence_fallback"
+    assert "Embedded Visual #1" not in q_data["answer"]
+    assert "[EV-1]" not in q_data["answer"]
+    assert "Page 1" in q_data["answer"]
+    assert len(q_data["citations"]) >= 1
+
+

@@ -5,18 +5,204 @@ let researchPapers = [];
 let activePaperDetail = null;
 let activeAnalysisMode = "breakdown";
 let qaMessages = [];
+let activeQaDocId = null;
+let activeQaVersionId = null;
 let pollTimer = null;
 let isUploadingPaper = false;
 let isUploadingVersion = false;
+let activeAnalysisExport = null;
+
+function setAnalysisToolbarState(exportState) {
+    activeAnalysisExport = exportState;
+    const copyBtn = document.getElementById("analysis-copy-btn");
+    const mdBtn = document.getElementById("analysis-download-md-btn");
+    const bibBtn = document.getElementById("analysis-download-bib-btn");
+    const regenBtn = document.getElementById("analysis-regenerate-btn");
+
+    const hasContent = Boolean(exportState && exportState.rawContent);
+    if (copyBtn) copyBtn.disabled = !hasContent;
+    if (mdBtn) mdBtn.disabled = !hasContent;
+    if (bibBtn) {
+        if (exportState && exportState.extractedBibtex) {
+            bibBtn.classList.remove("hidden");
+        } else {
+            bibBtn.classList.add("hidden");
+        }
+    }
+    if (regenBtn) {
+        if (exportState && exportState.isFallback) {
+            regenBtn.className = "px-3 py-1.5 rounded-lg bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white text-xs font-semibold flex items-center gap-1.5 shadow-md shadow-indigo-500/20 transition-all";
+        } else {
+            regenBtn.className = "px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 transition-all";
+        }
+    }
+}
+
+function copyActiveAnalysis() {
+    if (!activeAnalysisExport?.rawContent) return;
+    navigator.clipboard.writeText(activeAnalysisExport.rawContent)
+        .then(() => showToast("Full analysis copied to clipboard!", "success"))
+        .catch(() => showToast("Failed to copy analysis", "error"));
+}
+
+function downloadActiveAnalysisMd() {
+    if (!activeAnalysisExport?.rawContent) return;
+    downloadFileBlob(
+        activeAnalysisExport.rawContent,
+        `${activeAnalysisExport.safeFileBase}_${activeAnalysisExport.mode}.md`,
+        "text/markdown;charset=utf-8"
+    );
+}
+
+function downloadActiveBibtex() {
+    if (!activeAnalysisExport?.extractedBibtex) return;
+    downloadFileBlob(
+        activeAnalysisExport.extractedBibtex,
+        `${activeAnalysisExport.safeFileBase}.bib`,
+        "application/x-bibtex"
+    );
+}
+
+function cleanFallbackBanner(text) {
+    if (!text) return "";
+    return String(text)
+        .replace(/^\s*>\s*/gm, "")
+        .replace(/\[!(?:NOTE|WARNING|TIP|IMPORTANT|CAUTION)\]\s*/gi, "")
+        .trim();
+}
+
+function cleanQaSnippet(text) {
+    if (!text) return "";
+    return String(text)
+        .replace(/\x00/g, "")
+        .replace(/Embedded Visual\s*#\d+\s+in\s+[^:\n]+:\s*/gi, "")
+        .replace(/\[OCR_PAGE_\d+\]/gi, " ")
+        .replace(/\*{3,}|={3,}|_{3,}|-{3,}/g, " ")
+        .replace(/\[EV-\d+\]/gi, "")
+        .replace(/([A-Za-z]{2,})-\s*\n\s*([a-z]{2,})/g, "$1$2")
+        .replace(/([a-z])\.([A-Z])/g, "$1. $2")
+        .replace(/,([A-Za-z])/g, ", $1")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function truncateAtBoundary(text, maxLen = 260) {
+    const s = String(text || "").trim();
+    if (!s || s.length <= maxLen) return s;
+    const head = s.slice(0, maxLen);
+    const minBreak = Math.floor(maxLen * 0.45);
+    const lastPeriod = Math.max(head.lastIndexOf(". "), head.lastIndexOf("! "), head.lastIndexOf("? "));
+    if (lastPeriod >= minBreak) {
+        return head.slice(0, lastPeriod + 1).trim();
+    }
+    const lastSpace = head.lastIndexOf(" ");
+    if (lastSpace > 0) {
+        return head.slice(0, lastSpace).replace(/[\s,;:\-]+$/, "") + "…";
+    }
+    return head + "…";
+}
+
+function syncLibraryItemFromDetail(detail) {
+    if (!detail || !detail.document) return;
+    const idx = researchPapers.findIndex((p) => p.document.id === detail.document.id);
+    if (idx === -1) return;
+    const completedCount = (detail.analyses || []).filter((a) => a.status === "completed").length;
+    researchPapers[idx] = {
+        ...researchPapers[idx],
+        document: detail.document,
+        version_count: (detail.document.versions || []).length || researchPapers[idx].version_count,
+        analysis_count: completedCount,
+    };
+}
 
 function esc(val) {
     return typeof AskMyNotesVisuals !== "undefined" ? AskMyNotesVisuals.escapeHtml(val) : String(val || "");
 }
 
+function isLikelyCurrencySpan(inner) {
+    if (!inner || /^\s|\s$/.test(inner)) return true;
+    // Reject monetary literals such as "$10 to $20", "$100 and $200", or "$50k - $100k"
+    if (/^\d[\d,.kKmMbB%\s]*(?:\b(?:to|and|or|per|vs|for|from|in|of)\b|[–-])\s*$/i.test(inner)) return true;
+    if (/^\d/.test(inner) && /\s+[A-Za-z]{2,}/.test(inner) && !/[\\^_{}=+*\/<>()\[\]|]/.test(inner)) return true;
+    return false;
+}
+
+function protectMathExpressions(mdText) {
+    const codeTokens = [];
+    const mathTokens = [];
+    let masked = String(mdText || "");
+
+    // Temporarily mask fenced and inline code spans so math inside code blocks stays literal
+    masked = masked.replace(/```[\s\S]*?```|`[^`\n]+`/g, (match) => {
+        const token = `XAMNCODECAP${codeTokens.length}X`;
+        codeTokens.push({ token, raw: match });
+        return token;
+    });
+
+    const stashMath = (raw) => {
+        const token = `XAMNMATHCAP${mathTokens.length}X`;
+        mathTokens.push({ token, raw });
+        return token;
+    };
+
+    masked = masked.replace(/\$\$([\s\S]+?)\$\$/g, (m) => stashMath(m));
+    masked = masked.replace(/\\\[([\s\S]+?)\\\]/g, (m) => stashMath(m));
+    masked = masked.replace(/\\\(([\s\S]+?)\\\)/g, (m) => stashMath(m));
+    masked = masked.replace(/(?<!\\)\$([^\$\n]+?)(?<!\\)\$/g, (m, inner) => {
+        if (isLikelyCurrencySpan(inner)) return m;
+        return stashMath(m);
+    });
+
+    codeTokens.forEach(({ token, raw }) => {
+        masked = masked.replace(token, raw);
+    });
+
+    return { protectedText: masked, mathTokens };
+}
+
+function restoreMathTokens(html, mathTokens) {
+    if (!mathTokens || mathTokens.length === 0) return html;
+    let out = String(html || "");
+    const escapeHtmlChars = (s) =>
+        String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    mathTokens.forEach(({ token, raw }) => {
+        out = out.split(token).join(escapeHtmlChars(raw));
+    });
+    return out;
+}
+
+function renderMathInContainer(targetOrSelector) {
+    if (typeof document === "undefined") return;
+    const root = typeof targetOrSelector === "string"
+        ? document.querySelector(targetOrSelector)
+        : targetOrSelector;
+    if (!root) return;
+    const fn = typeof renderMathInElement === "function"
+        ? renderMathInElement
+        : (typeof window !== "undefined" && typeof window.renderMathInElement === "function" ? window.renderMathInElement : null);
+    if (!fn) return;
+    try {
+        fn(root, {
+            delimiters: [
+                { left: "$$", right: "$$", display: true },
+                { left: "\\[", right: "\\]", display: true },
+                { left: "$", right: "$", display: false },
+                { left: "\\(", right: "\\)", display: false },
+            ],
+            throwOnError: false,
+            ignoredTags: ["script", "noscript", "style", "textarea", "pre", "code"],
+        });
+    } catch (err) {
+        console.warn("KaTeX auto-render warning:", err);
+    }
+}
+
 function renderMd(mdText) {
     if (!mdText) return "";
     if (typeof marked !== "undefined" && typeof marked.parse === "function") {
-        return marked.parse(String(mdText));
+        const { protectedText, mathTokens } = protectMathExpressions(String(mdText));
+        const parsed = marked.parse(protectedText);
+        return restoreMathTokens(parsed, mathTokens);
     }
     return `<pre class="whitespace-pre-wrap text-xs">${esc(mdText)}</pre>`;
 }
@@ -110,7 +296,7 @@ function renderLibraryList() {
                             <div class="flex items-center gap-1.5 mt-1 flex-wrap">
                                 ${statusPillHtml(d.processing_status)}
                                 <span class="text-[9px] font-mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">v${d.active_version_number || 1}</span>
-                                <span class="text-[10px] font-mono text-slate-400">${item.analysis_count} analyses</span>
+                                <span class="text-[10px] font-mono text-slate-400">${item.analysis_count} ${item.analysis_count === 1 ? "analysis" : "analyses"}</span>
                             </div>
                             <p class="text-[10px] text-slate-500 mt-1 font-mono">Uploaded ${formatDateShort(d.created_at)}</p>
                         </div>
@@ -134,6 +320,8 @@ async function selectResearchPaper(paperId) {
     try {
         const res = await axios.get(`/api/research/papers/${paperId}`);
         activePaperDetail = res.data;
+        syncLibraryItemFromDetail(activePaperDetail);
+        setAnalysisToolbarState(null);
         renderLibraryList();
         renderActivePaperWorkspace();
 
@@ -143,6 +331,56 @@ async function selectResearchPaper(paperId) {
         }
     } catch (err) {
         showToast(err.response?.data?.message || "Failed to load research paper", "error");
+    }
+}
+
+function getActivePaperVersionId(detail = activePaperDetail) {
+    const doc = detail?.document;
+    if (!doc || !Array.isArray(doc.versions) || doc.versions.length === 0) return null;
+    const match = doc.versions.find((v) => v.version_number === doc.active_version_number);
+    return (match || doc.versions[0]).id || null;
+}
+
+async function loadPersistedQaHistory(paperId, versionId = null) {
+    if (!paperId) return;
+    activeQaDocId = paperId;
+    activeQaVersionId = versionId;
+    try {
+        const qs = versionId ? `?version_id=${encodeURIComponent(versionId)}` : "";
+        const res = await axios.get(`/api/research/${paperId}/qa${qs}`);
+        if (activeQaDocId !== paperId || activeQaVersionId !== versionId) return;
+        const rows = Array.isArray(res.data?.messages) ? res.data.messages : [];
+        qaMessages = rows.map((m) => ({
+            id: m.id,
+            role: m.role,
+            text: m.role === "user" ? m.content : "",
+            answer: m.role === "assistant" ? m.content : "",
+            confidence: m.confidence || "Low",
+            provider: m.is_fallback ? "evidence_fallback" : "persisted",
+            citations: Array.isArray(m.citations_json) ? m.citations_json : [],
+            visual_assets: Array.isArray(m.visuals_json) ? m.visuals_json : [],
+            created_at: m.created_at,
+        }));
+        renderQAMessages();
+    } catch (err) {
+        if (activeQaDocId !== paperId || activeQaVersionId !== versionId) return;
+        qaMessages = [];
+        renderQAMessages();
+    }
+}
+
+async function clearActiveQaThread() {
+    if (!activePaperDetail?.document?.id) return;
+    const docId = activePaperDetail.document.id;
+    const versionId = getActivePaperVersionId(activePaperDetail);
+    try {
+        const qs = versionId ? `?version_id=${encodeURIComponent(versionId)}` : "";
+        await axios.delete(`/api/research/${docId}/qa${qs}`);
+        qaMessages = [];
+        renderQAMessages();
+        showToast("Q&A thread cleared for this paper version", "success");
+    } catch (err) {
+        showToast(err.response?.data?.message || "Failed to clear Q&A thread", "error");
     }
 }
 
@@ -208,8 +446,12 @@ function renderActivePaperWorkspace() {
         `;
     }
 
+    const activeVerId = getActivePaperVersionId(activePaperDetail);
     qaMessages = [];
     renderQAMessages();
+    if (doc.processing_status === "completed") {
+        loadPersistedQaHistory(doc.id, activeVerId);
+    }
 }
 
 function populateAnalysisHistoryDropdown(analyses) {
@@ -411,23 +653,99 @@ function renderLoadingSkeleton(mode, forceRegenerate) {
     `;
 }
 
+function splitCollapsedMermaidStatements(raw) {
+    let text = String(raw || "");
+    text = text.replace(
+        /^(\s*(?:flowchart(?:\s+(?:TD|TB|BT|RL|LR))?|graph(?:\s+(?:TD|TB|BT|RL|LR))?))\s+(?=\S)/im,
+        "$1\n"
+    );
+    const lines = text.split(/\r?\n/);
+    const outLines = [];
+    const nodePat = "(?:[A-Za-z_][A-Za-z0-9_]*(?:\\s*(?:\\(\\[[^\\]]*\\]\\)|\\(\\([^)]*\\)\\)|\\[[^\\]]*\\]|\\{[^}]*\\}|\\([^)]*\\)))?)";
+    const arrowPat = "(?:-->|==>|-.->|---|->|→)";
+    const splitRe = new RegExp(
+        `(${arrowPat}(?:\\s*\\|[^|\\n]*\\|)?\\s*${nodePat})\\s+(?=(?:subgraph\\b|end\\b|${nodePat}\\s*${arrowPat}))`,
+        "g"
+    );
+
+    for (const rawLine of lines) {
+        const qSlots = [];
+        const masked = rawLine.replace(/"(?:\\.|[^"\\])*"/g, (m) => {
+            const tok = `QSLOT${qSlots.length}END`;
+            qSlots.push(m);
+            return tok;
+        });
+        const semiParts = masked.split(/\s*;\s*/).filter((p) => p.trim().length > 0);
+        for (let seg of semiParts) {
+            let prev;
+            do {
+                prev = seg;
+                seg = seg.replace(splitRe, "$1\n");
+            } while (seg !== prev);
+            for (const sub of seg.split("\n")) {
+                const restored = sub.replace(/QSLOT(\d+)END/g, (_, idx) => qSlots[Number(idx)] ?? "");
+                if (restored.trim()) outLines.push(restored.trimEnd());
+            }
+        }
+    }
+    return outLines.join("\n");
+}
+
+function buildResearchMermaidCardHtml(rawCode, title = "Architecture Pipeline Diagram") {
+    const cleanCode = splitCollapsedMermaidStatements(String(rawCode || "").trim());
+    const safeAttr = esc(cleanCode);
+    return [
+        `<div class="mermaid-diagram-card my-4 p-4 bg-[#080c14] border border-indigo-500/30 rounded-2xl shadow-xl text-center">`,
+        `<div class="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 text-xs text-indigo-400 font-mono gap-2">`,
+        `<span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> ${esc(title)}</span>`,
+        `<div class="flex items-center gap-1.5">`,
+        `<button type="button" data-action="zoom-diagram" onclick="AskMyNotesVisuals.openDiagramInspector(this.closest('.mermaid-diagram-card'))" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Zoom & Pan Diagram Inspector">`,
+        `<i class="fa-solid fa-expand"></i><span>Zoom</span></button>`,
+        `<button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(cleanCode)}')); showToast('Mermaid code copied', 'success')" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Copy Mermaid Code">`,
+        `<i class="fa-regular fa-copy"></i><span>Copy Code</span></button>`,
+        `<button type="button" onclick="this.closest('.mermaid-diagram-card').querySelector('.mermaid-raw-source')?.classList.toggle('hidden')" class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Toggle Mermaid Source">`,
+        `<i class="fa-solid fa-code"></i><span>Source</span></button>`,
+        `</div></div>`,
+        `<div class="mermaid-target text-xs text-slate-200 min-h-[60px] flex items-center justify-center" data-mermaid-code="${safeAttr}">`,
+        `<div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Synthesizing interactive diagram...</div>`,
+        `</div>`,
+        `<pre class="mermaid-raw-source hidden mt-3 p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 text-left overflow-x-auto whitespace-pre">${safeAttr}</pre>`,
+        `</div>`,
+    ].join("");
+}
+
 function sanitizeResearchMermaidCode(raw) {
     if (typeof sanitizeMermaidCode === 'function') return sanitizeMermaidCode(raw);
-    let code = String(raw || '').trim().replace(/^```(?:mermaid)?\s*/i, '').replace(/```\s*$/i, '').trim();
-    code = code.replace(/-\s*-(?:\s*-)*>/g, ' --> ');
-    code = code.replace(/-\s*-->/g, ' --> ');
-    code = code.replace(/--+>/g, ' --> ');
-    code = code.replace(/\s*→\s*/g, ' --> ');
-    code = code.replace(/(?<![-=.])->(?![->])/g, ' --> ');
-    if (!/^(flowchart|graph|sequenceDiagram|classDiagram|stateDiagram|erDiagram|gantt|pie|gitGraph|mindmap)\b/i.test(code)) {
+    let code = String(raw || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&')
+        .trim()
+        .replace(/^```(?:mermaid)?\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim();
+    code = splitCollapsedMermaidStatements(code);
+    const directiveRe = /(?:^|\n)\s*(flowchart\s+(?:TD|TB|BT|RL|LR)|flowchart|graph\s+(?:TD|TB|BT|RL|LR)|graph|sequenceDiagram|classDiagram|stateDiagram(?:-v2)?|erDiagram|gantt|pie|gitGraph|mindmap)\b/i;
+    const match = code.match(directiveRe);
+    if (match) {
+        const idx = code.search(directiveRe);
+        if (idx > 0) code = code.substring(idx).trim();
+    } else {
         code = 'flowchart TD\n' + code;
     }
+    code = code.replace(/-\s+-(?:\s*-)*>/g, '-->');
+    code = code.replace(/-\s*-->/g, '-->');
+    code = code.replace(/---+>/g, '-->');
+    code = code.replace(/\s*→\s*/g, ' --> ');
+    code = code.replace(/(?<![-=.])->(?![->])/g, ' --> ');
     return code;
 }
 
-async function triggerResearchMermaid() {
+async function triggerResearchMermaid(containerSelector = '#research-analysis-output') {
     if (typeof mermaid === 'undefined') return;
-    const targets = document.querySelectorAll('#research-analysis-output .mermaid-target:not([data-rendered="true"])');
+    const targets = document.querySelectorAll(`${containerSelector} .mermaid-target:not([data-rendered="true"])`);
     let idCounter = 0;
     for (const el of targets) {
         el.setAttribute('data-rendered', 'true');
@@ -538,6 +856,7 @@ async function openAnalysisMode(mode, forceRegenerate = false) {
     if (outEl) {
         outEl.innerHTML = renderLoadingSkeleton(mode, forceRegenerate);
     }
+    setAnalysisToolbarState(null);
 
     try {
         const res = await axios.post(`/api/research/papers/${activePaperDetail.document.id}/analyses`, {
@@ -545,9 +864,10 @@ async function openAnalysisMode(mode, forceRegenerate = false) {
             force_regenerate: forceRegenerate,
         });
         renderAnalysisResult(res.data);
-        // Refresh paper detail silently to update revision dropdown & last_analyzed_at without losing selection
+        // Refresh paper detail silently to update revision dropdown, sidebar count & last_analyzed_at
         const refreshed = await axios.get(`/api/research/papers/${activePaperDetail.document.id}`);
         activePaperDetail = refreshed.data;
+        syncLibraryItemFromDetail(activePaperDetail);
         populateAnalysisHistoryDropdown(activePaperDetail.analyses || []);
         document.getElementById("active-paper-analyzed").innerText = `Last Analyzed: ${formatDateShort(activePaperDetail.document.last_analyzed_at)}`;
         renderLibraryList();
@@ -608,7 +928,7 @@ function renderAnalysisResult(data) {
 
     // Parse sections into structured cards
     activeRenderedSections = parseAnalysisSections(rawContent);
-    const preamble = activeRenderedSections.preamble || "";
+    const preamble = cleanFallbackBanner(activeRenderedSections.preamble || "");
 
     // Feature-specific top hero banners
     let featureHero = "";
@@ -684,43 +1004,21 @@ function renderAnalysisResult(data) {
 
     // Render individual section cards
     const sectionsHtml = activeRenderedSections.map((sec, idx) => {
-        // Transform any mermaid blocks inside section body
-        let bodyContent = sec.content;
-        const hasMermaid = /```mermaid[\s\S]*?```/i.test(bodyContent);
-        if (hasMermaid) {
-            bodyContent = bodyContent.replace(/```mermaid\s*\n([\s\S]+?)\n```/gi, (_, code) => {
-                const cleanCode = code.trim();
-                const safeAttr = esc(cleanCode);
-                return `
-                    <div class="mermaid-diagram-card my-4 p-4 bg-[#080c14] border border-indigo-500/30 rounded-2xl shadow-xl text-center">
-                        <div class="flex items-center justify-between pb-2 mb-3 border-b border-slate-800 text-xs text-indigo-400 font-mono gap-2">
-                            <span class="flex items-center gap-1.5 font-bold"><i class="fa-solid fa-diagram-project"></i> Architecture Pipeline Diagram</span>
-                            <div class="flex items-center gap-1.5">
-                                <button type="button" data-action="zoom-diagram" onclick="AskMyNotesVisuals.openDiagramInspector(this.closest('.mermaid-diagram-card'))"
-                                    class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Zoom & Pan Diagram Inspector">
-                                    <i class="fa-solid fa-expand"></i>
-                                    <span>Zoom</span>
-                                </button>
-                                <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(cleanCode)}')); showToast('Mermaid code copied', 'success')"
-                                    class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Copy Mermaid Code">
-                                    <i class="fa-regular fa-copy"></i>
-                                    <span>Copy Code</span>
-                                </button>
-                                <button type="button" onclick="this.closest('.mermaid-diagram-card').querySelector('.mermaid-raw-source')?.classList.toggle('hidden')"
-                                    class="text-slate-400 hover:text-white text-[11px] font-sans flex items-center gap-1 px-2 py-0.5 rounded hover:bg-slate-800 transition-colors" title="Toggle Mermaid Source">
-                                    <i class="fa-solid fa-code"></i>
-                                    <span>Source</span>
-                                </button>
-                            </div>
-                        </div>
-                        <div class="mermaid-target text-xs text-slate-200 min-h-[60px] flex items-center justify-center" data-mermaid-code="${safeAttr}">
-                            <div class="flex items-center gap-2 text-indigo-400/70 text-xs font-mono"><i class="fa-solid fa-circle-notch fa-spin"></i> Synthesizing interactive diagram...</div>
-                        </div>
-                        <pre class="mermaid-raw-source hidden mt-3 p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-mono text-slate-300 text-left overflow-x-auto whitespace-pre">${safeAttr}</pre>
-                    </div>
-                `;
-            });
-        }
+        // Replace mermaid fences with Markdown-safe placeholders BEFORE marked.parse(), then restore raw card HTML
+        const mermaidCards = [];
+        const bodyWithPlaceholders = String(sec.content || "").replace(
+            /```mermaid(?:\s*\r?\n|\s+)([\s\S]+?)\r?\n?```/gi,
+            (_, code) => {
+                const token = `XAMNMERMAIDCARD${mermaidCards.length}X`;
+                mermaidCards.push({
+                    token,
+                    html: buildResearchMermaidCardHtml(code, "Architecture Pipeline Diagram"),
+                });
+                return `\n\n${token}\n\n`;
+            }
+        );
+
+        let bodyContent = bodyWithPlaceholders;
 
         // Dedicated BibTeX export box if section contains bibtex
         let extraBibtexBox = "";
@@ -766,6 +1064,13 @@ function renderAnalysisResult(data) {
             }
         }
 
+        let renderedBodyHtml = renderMd(bodyContent);
+        mermaidCards.forEach(({ token, html }) => {
+            renderedBodyHtml = renderedBodyHtml
+                .replace(new RegExp(`<p>\\s*${token}\\s*</p>`, "g"), html)
+                .replace(token, html);
+        });
+
         const cardBorderCls = sec.customBorder || "bg-[#0b0f19]/90 border border-slate-800 hover:border-slate-700/80";
 
         return `
@@ -793,7 +1098,7 @@ function renderAnalysisResult(data) {
                 </div>
                 <div id="section-body-${idx}" class="prose-dark text-xs sm:text-sm leading-relaxed text-slate-200 overflow-x-auto">
                     ${extraCitationHelper}
-                    ${renderMd(bodyContent)}
+                    ${renderedBodyHtml}
                     ${extraBibtexBox}
                 </div>
             </div>
@@ -803,49 +1108,52 @@ function renderAnalysisResult(data) {
     const visualsHtml = typeof AskMyNotesVisuals !== "undefined"
         ? AskMyNotesVisuals.renderVisualAnswerGallery(data.visual_assets || [], data.citations || [])
         : "";
-    const citationsHtml = typeof AskMyNotesVisuals !== "undefined"
+    const rawCitationsHtml = typeof AskMyNotesVisuals !== "undefined"
         ? AskMyNotesVisuals.renderCitationPills(data.citations || [])
         : "";
+    const evidenceUid = "res-ev-" + Math.random().toString(36).slice(2, 9);
+    const citationsHtml = rawCitationsHtml
+        ? `
+            <div class="mt-4 p-3.5 rounded-xl bg-slate-950/80 border border-slate-800/90">
+                <button type="button" onclick="document.getElementById('${evidenceUid}')?.classList.toggle('hidden'); this.querySelector('i.fa-chevron-down')?.classList.toggle('fa-rotate-180')"
+                    class="w-full flex items-center justify-between text-xs font-semibold text-indigo-300 hover:text-indigo-200 transition-colors">
+                    <span class="flex items-center gap-2">
+                        <i class="fa-solid fa-shield-halved text-emerald-400"></i>
+                        <span>Grounded Evidence &amp; Extracted Passages (${(data.citations || []).length})</span>
+                    </span>
+                    <i class="fa-solid fa-chevron-down text-[11px] text-slate-400 transition-transform"></i>
+                </button>
+                <div id="${evidenceUid}" class="hidden mt-2">
+                    ${rawCitationsHtml}
+                </div>
+            </div>
+        `
+        : "";
 
-    // Download buttons
-    const downloadBibtexBtn = extractedBibtex
-        ? `<button type="button" onclick="downloadFileBlob(decodeURIComponent('${encodeURIComponent(extractedBibtex)}'), '${safeFileBase}.bib', 'application/x-bibtex')"
-            class="text-xs px-3 py-1.5 rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/30 flex items-center gap-1.5 transition-colors">
-            <i class="fa-solid fa-download text-[11px]"></i>
-            <span>Download .bib</span>
-           </button>`
+    setAnalysisToolbarState({
+        rawContent,
+        safeFileBase,
+        mode: activeAnalysisMode || mode,
+        extractedBibtex,
+        isFallback,
+    });
+
+    const providerLabel = !isFallback && data.model_provider && data.model_provider !== "evidence_fallback"
+        ? `<span class="text-[11px] font-mono text-slate-400">${esc(data.model_provider)}</span>`
         : "";
 
     outEl.innerHTML = `
-        <div class="flex flex-wrap items-center justify-between gap-3 pb-3 mb-4 border-b border-slate-800/80">
+        <div class="flex flex-wrap items-center justify-between gap-2 pb-3 mb-4 border-b border-slate-800/80">
             <div class="flex items-center gap-2 flex-wrap">
                 ${badge}
-                <span class="text-[11px] font-mono text-slate-400">${esc(data.model_provider || "")} ${data.model_name ? `(${esc(data.model_name)})` : ""}</span>
-            </div>
-            <div class="flex items-center gap-2 flex-wrap">
-                <button type="button" onclick="openAnalysisMode(activeAnalysisMode, true)"
-                    class="text-xs px-3 py-1.5 rounded-lg ${isFallback ? 'bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-500 hover:to-violet-500 text-white font-semibold shadow-md shadow-indigo-500/20' : 'bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700'} flex items-center gap-1.5 transition-all" title="Force AI regeneration bypassing cache">
-                    <i class="fa-solid fa-rotate-right text-[11px]"></i>
-                    <span>Regenerate AI Analysis</span>
-                </button>
-                <button type="button" onclick="navigator.clipboard.writeText(decodeURIComponent('${encodeURIComponent(rawContent)}')); showToast('Full analysis copied to clipboard!', 'success')"
-                    class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-colors">
-                    <i class="fa-regular fa-copy text-[11px]"></i>
-                    <span>Copy Full Analysis</span>
-                </button>
-                <button type="button" onclick="downloadFileBlob(decodeURIComponent('${encodeURIComponent(rawContent)}'), '${safeFileBase}_${esc(activeAnalysisMode)}.md', 'text/markdown;charset=utf-8')"
-                    class="text-xs px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-colors">
-                    <i class="fa-solid fa-download text-[11px]"></i>
-                    <span>Download Markdown (.md)</span>
-                </button>
-                ${downloadBibtexBtn}
+                ${providerLabel}
             </div>
         </div>
         ${featureHero}
         ${preamble ? `
             <div class="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 mb-4 flex items-start gap-2.5">
                 <i class="fa-solid fa-circle-info text-amber-400 text-sm mt-0.5 flex-shrink-0"></i>
-                <div class="space-y-1">${renderMd(preamble)}</div>
+                <div class="leading-relaxed">${esc(preamble.replace(/\*\*/g, ""))}</div>
             </div>
         ` : ""}
         <div id="analysis-sections-container" class="space-y-4">
@@ -855,6 +1163,7 @@ function renderAnalysisResult(data) {
         ${citationsHtml}
     `;
 
+    renderMathInContainer(outEl);
     setTimeout(() => {
         triggerResearchMermaid();
     }, 40);
@@ -902,6 +1211,42 @@ function renderExtractedVisualsGallery(visualAssets) {
     }).join("");
 }
 
+function formatInlineCitationsHtml(html, citations) {
+    if (!html || !Array.isArray(citations) || citations.length === 0 || typeof AskMyNotesVisuals === "undefined") {
+        return html;
+    }
+    const tagToKey = new Map();
+    citations.forEach((cit, idx) => {
+        const key = AskMyNotesVisuals.registerCitation(cit);
+        const tag = String(cit.citation_tag || `EV-${idx + 1}`).toUpperCase();
+        if (!tagToKey.has(tag)) tagToKey.set(tag, key);
+    });
+    return String(html).replace(/\[EV-(\d+)\]/gi, (full, num) => {
+        const tag = `EV-${num}`;
+        const key = tagToKey.get(tag);
+        if (!key) return full;
+        return `<button type="button" onclick="AskMyNotesVisuals.openByKey('${key}')" class="inline-flex items-center px-1.5 py-0.5 mx-0.5 rounded bg-indigo-500/20 hover:bg-indigo-500/35 text-indigo-300 border border-indigo-500/35 font-mono text-[10px] font-semibold align-baseline cursor-pointer transition-colors" title="Inspect grounded citation [${tag}]">[${tag}]</button>`;
+    });
+}
+
+function renderQaMarkdownWithMermaid(rawAnswer, citations) {
+    const cards = [];
+    const textWithPlaceholders = String(rawAnswer || "").replace(
+        /```mermaid(?:\s*\r?\n|\s+)([\s\S]+?)\r?\n?```/gi,
+        (_, code) => {
+            const idx = cards.length;
+            cards.push(buildResearchMermaidCardHtml(code, "Interactive Flowchart / Diagram"));
+            return `\n\nXAMNQAMERMAID${idx}X\n\n`;
+        }
+    );
+    let html = renderMd(textWithPlaceholders);
+    cards.forEach((cardHtml, idx) => {
+        const token = `XAMNQAMERMAID${idx}X`;
+        html = html.replace(new RegExp(`<p>\\s*${token}\\s*</p>`, "g"), cardHtml).replace(token, cardHtml);
+    });
+    return formatInlineCitationsHtml(html, citations);
+}
+
 function renderQAMessages() {
     const box = document.getElementById("research-qa-messages");
     if (!box) return;
@@ -915,20 +1260,62 @@ function renderQAMessages() {
             return `<div class="flex justify-end"><div class="max-w-xl bg-gradient-to-r from-indigo-500 to-violet-600 text-white px-4 py-2.5 rounded-2xl text-xs sm:text-sm shadow-md">${esc(m.text)}</div></div>`;
         }
         const visualsHtml = AskMyNotesVisuals.renderVisualAnswerGallery(m.visual_assets || [], m.citations || []);
-        const citationsHtml = AskMyNotesVisuals.renderCitationPills(m.citations || []);
+        const citations = Array.isArray(m.citations) ? m.citations : [];
+        const isFallbackQa = m.provider === "evidence_fallback" || String(m.answer || "").includes("AI synthesis is currently unavailable");
+
+        let bodyHtml = "";
+        if (isFallbackQa && citations.length > 0) {
+            const snippetCards = citations.slice(0, 4).map((cit) => {
+                const key = AskMyNotesVisuals.registerCitation(cit);
+                const loc = AskMyNotesVisuals.formatLocator(cit);
+                const cleanedExcerpt = truncateAtBoundary(cleanQaSnippet(cit.excerpt || cit.text || ""), 260);
+                return `
+                    <div class="p-3.5 rounded-xl bg-slate-900/70 border border-slate-800 hover:border-indigo-500/40 transition-colors space-y-2">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-[10px] font-mono px-2 py-0.5 rounded-full bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-semibold">${esc(loc)}</span>
+                            <button type="button" onclick="AskMyNotesVisuals.openByKey('${key}')"
+                                class="text-[11px] font-semibold text-indigo-400 hover:text-indigo-300 flex items-center gap-1 transition-colors">
+                                <i class="fa-solid fa-magnifying-glass text-[10px]"></i>
+                                <span>Inspect</span>
+                            </button>
+                        </div>
+                        <p class="text-xs sm:text-sm text-slate-200 leading-relaxed">${esc(cleanedExcerpt || "Visual or non-text evidence item.")}</p>
+                    </div>
+                `;
+            }).join("");
+
+            bodyHtml = `
+                <div class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-xs text-amber-200 flex items-center gap-2">
+                    <i class="fa-solid fa-circle-info text-amber-400 flex-shrink-0"></i>
+                    <span>AI synthesis is temporarily unavailable — showing grounded excerpts from your paper.</span>
+                </div>
+                <div class="space-y-2.5">${snippetCards}</div>
+            `;
+        } else {
+            const citationsHtml = AskMyNotesVisuals.renderCitationPills(citations);
+            const renderedAnswerHtml = renderQaMarkdownWithMermaid(m.answer, citations);
+            bodyHtml = `
+                <div class="prose-dark text-xs sm:text-sm leading-relaxed text-slate-200">${renderedAnswerHtml}</div>
+                ${citationsHtml}
+            `;
+        }
+
         return `
-            <div class="bg-[#0b0f19] border border-slate-800 rounded-2xl p-4 space-y-2">
+            <div class="bg-[#0b0f19] border border-slate-800 rounded-2xl p-4 space-y-3">
                 <div class="flex items-center justify-between text-[11px] font-mono text-slate-400 border-b border-slate-800/80 pb-2">
                     <span class="text-indigo-300 font-bold">Evidence-Grounded Answer</span>
                     <span>Confidence: ${esc(m.confidence || "Low")}</span>
                 </div>
-                <div class="prose-dark text-xs sm:text-sm leading-relaxed text-slate-200">${renderMd(m.answer)}</div>
+                ${bodyHtml}
                 ${visualsHtml}
-                ${citationsHtml}
             </div>
         `;
     }).join("");
     box.scrollTop = box.scrollHeight;
+    renderMathInContainer(box);
+    setTimeout(() => {
+        triggerResearchMermaid("#research-qa-messages");
+    }, 30);
 }
 
 document.getElementById("research-qa-form")?.addEventListener("submit", async (e) => {
@@ -939,25 +1326,34 @@ document.getElementById("research-qa-form")?.addEventListener("submit", async (e
     const query = (input?.value || "").trim();
     if (!query) return;
 
+    const docId = activePaperDetail.document.id;
+    const versionId = getActivePaperVersionId(activePaperDetail);
+    const historyPayload = qaMessages.slice(-6).map((m) => ({
+        role: m.role,
+        text: m.text || m.answer || "",
+    }));
+
     qaMessages.push({ role: "user", text: query });
     input.value = "";
     renderQAMessages();
     if (submitBtn) submitBtn.disabled = true;
 
     try {
-        const res = await axios.post(`/api/research/papers/${activePaperDetail.document.id}/ask`, {
+        const res = await axios.post(`/api/research/${docId}/qa`, {
             query,
-            conversation: qaMessages.slice(0, -1).map((m) => ({
-                role: m.role,
-                text: m.text || m.answer || "",
-            })),
+            document_version_id: versionId,
+            conversation: historyPayload,
         });
+        const ragData = res.data.rag_result || res.data;
+        const assistantMsg = res.data.assistant_message || {};
         qaMessages.push({
+            id: assistantMsg.id || null,
             role: "assistant",
-            answer: res.data.answer,
-            confidence: res.data.confidence,
-            citations: res.data.citations || [],
-            visual_assets: res.data.visual_assets || [],
+            answer: assistantMsg.content || ragData.answer,
+            confidence: assistantMsg.confidence || ragData.confidence,
+            provider: assistantMsg.is_fallback ? "evidence_fallback" : (ragData.provider || "persisted"),
+            citations: assistantMsg.citations_json || ragData.citations || [],
+            visual_assets: assistantMsg.visuals_json || ragData.visual_assets || [],
         });
         renderQAMessages();
     } catch (err) {

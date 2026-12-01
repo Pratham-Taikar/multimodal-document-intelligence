@@ -195,7 +195,7 @@ async function runOrReopenResearchAnalysis(pgUserId, paperId, payload, userDoc =
     method: 'POST',
     headers: buildHeaders(pgUserId, userDoc, { 'Content-Type': 'application/json' }),
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(90_000),
+    signal: AbortSignal.timeout(120_000),
   });
   return parseJsonOrThrow(res);
 }
@@ -223,6 +223,35 @@ async function fetchDocumentDownloadResponse(pgUserId, documentId, versionNumber
   });
 }
 
+async function getResearchQaHistory(pgUserId, documentId, versionId = null) {
+  const qs = versionId ? `?version_id=${encodeURIComponent(versionId)}` : '';
+  const res = await fetchWithServiceGuard(`${FASTAPI_BASE_URL}/api/v1/research/papers/${documentId}/qa${qs}`, {
+    headers: buildHeaders(pgUserId),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return parseJsonOrThrow(res);
+}
+
+async function postResearchQaTurn(pgUserId, documentId, payload, userDoc = null) {
+  const res = await fetchWithServiceGuard(`${FASTAPI_BASE_URL}/api/v1/research/papers/${documentId}/qa`, {
+    method: 'POST',
+    headers: buildHeaders(pgUserId, userDoc, { 'Content-Type': 'application/json' }),
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(90_000),
+  });
+  return parseJsonOrThrow(res);
+}
+
+async function clearResearchQaHistory(pgUserId, documentId, versionId = null) {
+  const qs = versionId ? `?version_id=${encodeURIComponent(versionId)}` : '';
+  const res = await fetchWithServiceGuard(`${FASTAPI_BASE_URL}/api/v1/research/papers/${documentId}/qa${qs}`, {
+    method: 'DELETE',
+    headers: buildHeaders(pgUserId),
+    signal: AbortSignal.timeout(10_000),
+  });
+  return parseJsonOrThrow(res);
+}
+
 module.exports = {
   FASTAPI_BASE_URL,
   syncIdentity,
@@ -238,5 +267,8 @@ module.exports = {
   getResearchAnalysisById,
   fetchVisualAssetResponse,
   fetchDocumentDownloadResponse,
+  getResearchQaHistory,
+  postResearchQaTurn,
+  clearResearchQaHistory,
 };
 

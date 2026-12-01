@@ -3,6 +3,9 @@ const backendClient = require('../services/backendClient');
 
 function rewriteAssetUrls(payload) {
   if (!payload || typeof payload !== 'object') return payload;
+  if (Array.isArray(payload)) {
+    return payload.map((item) => rewriteAssetUrls(item));
+  }
   const rewriteUrl = (u) => (typeof u === 'string' ? u.replace(/^\/api\/v1\/assets\//, '/api/assets/') : u);
 
   if (Array.isArray(payload.citations)) {
@@ -16,6 +19,24 @@ function rewriteAssetUrls(payload) {
       ...v,
       url: rewriteUrl(v.url),
     }));
+  }
+  if (Array.isArray(payload.citations_json)) {
+    payload.citations_json = payload.citations_json.map((c) => ({
+      ...c,
+      visual_asset_url: rewriteUrl(c.visual_asset_url),
+    }));
+  }
+  if (Array.isArray(payload.visuals_json)) {
+    payload.visuals_json = payload.visuals_json.map((v) => ({
+      ...v,
+      url: rewriteUrl(v.url),
+    }));
+  }
+  if (payload.assistant_message) {
+    rewriteAssetUrls(payload.assistant_message);
+  }
+  if (payload.rag_result) {
+    rewriteAssetUrls(payload.rag_result);
   }
   return payload;
 }
@@ -193,6 +214,57 @@ exports.askPaperQuestion = async (req, res) => {
   }
 };
 
+exports.getPaperQaHistory = async (req, res) => {
+  try {
+    const { pgUserId } = await resolveSessionIdentity(req);
+    const messages = await backendClient.getResearchQaHistory(
+      pgUserId,
+      req.params.documentId,
+      req.query?.version_id || null
+    );
+    res.json({ messages: rewriteAssetUrls(messages) });
+  } catch (err) {
+    handleControllerError(res, err, 'Failed to load Q&A history.');
+  }
+};
+
+exports.postPaperQaTurn = async (req, res) => {
+  try {
+    const { userDoc, pgUserId } = await resolveSessionIdentity(req);
+    const query = String(req.body?.query || '').trim();
+    if (!query) {
+      return res.status(400).json({ message: 'Question is required' });
+    }
+    const result = await backendClient.postResearchQaTurn(
+      pgUserId,
+      req.params.documentId,
+      {
+        query,
+        document_version_id: req.body?.document_version_id || null,
+        conversation: Array.isArray(req.body?.conversation) ? req.body.conversation : [],
+      },
+      userDoc
+    );
+    res.json(rewriteAssetUrls(result));
+  } catch (err) {
+    handleControllerError(res, err, 'Failed to query and save research paper Q&A.');
+  }
+};
+
+exports.clearPaperQaHistory = async (req, res) => {
+  try {
+    const { pgUserId } = await resolveSessionIdentity(req);
+    const out = await backendClient.clearResearchQaHistory(
+      pgUserId,
+      req.params.documentId,
+      req.query?.version_id || null
+    );
+    res.json(out);
+  } catch (err) {
+    handleControllerError(res, err, 'Failed to clear Q&A history.');
+  }
+};
+
 exports.proxyVisualAsset = async (req, res) => {
   try {
     const { pgUserId } = await resolveSessionIdentity(req);
@@ -218,7 +290,12 @@ exports.proxyDocumentDownload = async (req, res) => {
       req.query.version_number || null
     );
     if (!upstream.ok) {
-      return res.status(upstream.status).json({ message: 'Document not found or access denied' });
+      let msg = 'Document not found or access denied';
+      try {
+        const errBody = await upstream.json();
+        msg = errBody?.error?.message || errBody?.detail || errBody?.message || msg;
+      } catch (_) {}
+      return res.status(upstream.status).json({ message: msg });
     }
     const arrayBuf = await upstream.arrayBuffer();
     res.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');

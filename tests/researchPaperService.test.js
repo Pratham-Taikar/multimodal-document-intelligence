@@ -73,3 +73,38 @@ test("3. analyzeResearchPaper fails gracefully when no document exists", async (
   assert.equal(!!res.error, true);
   assert.equal(res.error.includes("No documents uploaded"), true);
 });
+
+test("4. analyzeResearchPaper returns grounded feature-specific fallbacks for all 4 modes when LLM fails", async () => {
+  DocumentChunk.find = () => ({
+    lean: async () => mockPaperChunks()
+  });
+
+  process.env.AI_PROVIDER_ORDER = "groq";
+  process.env.GROQ_API_KEY = "mock-groq-key";
+
+  setProviderImplementations({
+    groq: async () => {
+      throw new Error("Simulated Groq 503 outage");
+    }
+  });
+
+  const breakdown = await analyzeResearchPaper("sub123", "user123", "breakdown");
+  const methodology = await analyzeResearchPaper("sub123", "user123", "methodology");
+  const critique = await analyzeResearchPaper("sub123", "user123", "critique");
+  const citations = await analyzeResearchPaper("sub123", "user123", "citations");
+
+  for (const res of [breakdown, methodology, critique, citations]) {
+    assert.equal(res.success, true);
+    assert.equal(res.result.includes("AI synthesis is temporarily unavailable"), true);
+    assert.equal(res.result.includes("[!NOTE]"), false);
+  }
+
+  assert.equal(breakdown.result.includes("### 1. Paper Overview & Metadata"), true);
+  assert.equal(methodology.result.includes("### 9. Architecture Pipeline Diagram"), true);
+  assert.equal(methodology.result.includes("Not stated in the paper."), true);
+  assert.equal(critique.result.includes("Author-Acknowledged Limitations"), true);
+  assert.equal(critique.result.includes("Potential Methodological Weaknesses"), true);
+  assert.equal(citations.result.includes("```bibtex"), true);
+  assert.equal(citations.result.includes('year = "2026"'), false);
+  assert.equal(citations.result.includes("Publication Year"), true);
+});

@@ -77,6 +77,41 @@ class RAGQueryResult:
     explainable_citation: Optional[Any] = None
 
 
+_EMBEDDED_VISUAL_PREFIX_RE = re.compile(r"Embedded Visual\s*#\d+\s+in\s+[^:\n]+:\s*", re.IGNORECASE)
+_OCR_PAGE_MARKER_RE = re.compile(r"\[OCR_PAGE_\d+\]", re.IGNORECASE)
+
+
+def clean_qa_snippet(text: str) -> str:
+    """Strip noisy visual/OCR boilerplate and normalize glued OCR spacing safely."""
+    if not text:
+        return ""
+    s = str(text).replace("\x00", "").replace("\u0000", "")
+    s = _EMBEDDED_VISUAL_PREFIX_RE.sub("", s)
+    s = _OCR_PAGE_MARKER_RE.sub(" ", s)
+    s = re.sub(r"\*{3,}|={3,}|_{3,}|-{3,}", " ", s)
+    s = re.sub(r"([A-Za-z]{2,})-\s*\n\s*([a-z]{2,})", r"\1\2", s)
+    s = re.sub(r"([a-z])\.([A-Z])", r"\1. \2", s)
+    s = re.sub(r",([A-Za-z])", r", \1", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+
+def truncate_at_boundary(text: str, max_len: int = 260) -> str:
+    """Truncate text at the last sentence or word boundary before max_len (never mid-word)."""
+    s = (text or "").strip()
+    if len(s) <= max_len:
+        return s
+    head = s[:max_len]
+    min_break = max(1, max_len // 2)
+    last_sentence = max(head.rfind(". "), head.rfind("! "), head.rfind("? "))
+    if last_sentence >= min_break:
+        return head[: last_sentence + 1].strip()
+    last_space = head.rfind(" ")
+    if last_space > 0:
+        return head[:last_space].rstrip(" ,;:-") + "…"
+    return head + "…"
+
+
 def _extract_claim_window(text: str, start: int, end: int) -> str:
     """Extract the local sentence or bullet claim surrounding an [EV-k] marker."""
     left_nl = text.rfind("\n", 0, start)
@@ -211,7 +246,11 @@ def validate_and_bind_citations(
                 element_type=ev.element_type,
                 source_origin=ev.source_origin,
                 bounding_box=ev.bounding_box,
-                excerpt=ev.content[:500] + ("..." if len(ev.content) > 500 else ""),
+                excerpt=(
+                    ev.content
+                    if len(ev.content) <= 500
+                    else truncate_at_boundary(ev.content, 500)
+                ),
                 score=ev.score,
                 visual_asset_id=va.asset_id if va else None,
                 visual_asset_url=va.url if va else None,
@@ -493,14 +532,22 @@ class GroundedRAGService:
                 det_fallback = generate_deterministic_fallback_diagram(query, grounded_sample, diag_kind)
 
             # Graceful evidence-only fallback when no AI key / Ollama is reachable
-            raw_answer = (
-                "AI synthesis is currently unavailable, but the following grounded evidence was retrieved from your documents:\n\n"
-                + "\n".join(
-                    f"- **[EV-{i + 1}]** ({ev.document_filename}"
-                    + (f", Page {ev.page_number}" if ev.page_number else "")
-                    + f"): {ev.content[:280]}"
-                    for i, ev in enumerate(retrieved[:3])
+            fallback_snippets: List[str] = []
+            for ev in retrieved[:3]:
+                cleaned_snippet = clean_qa_snippet(ev.content)
+                excerpt = truncate_at_boundary(cleaned_snippet, 260)
+                if not excerpt:
+                    continue
+                loc = (
+                    f"Page {ev.page_number}"
+                    if ev.page_number is not None
+                    else (f"Slide {ev.slide_number}" if ev.slide_number is not None else "Excerpt")
                 )
+                fallback_snippets.append(f"- **{loc}** ({ev.document_filename}): {excerpt}")
+
+            raw_answer = (
+                "AI synthesis is currently unavailable. Here are the most relevant grounded excerpts from your documents:\n\n"
+                + ("\n".join(fallback_snippets) if fallback_snippets else "No readable text excerpts were retrieved.")
             )
             if det_fallback and validate_mermaid_diagram(det_fallback).valid:
                 raw_answer += f"\n\n```mermaid\n{det_fallback}\n```"

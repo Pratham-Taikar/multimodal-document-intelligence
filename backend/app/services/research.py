@@ -1,29 +1,32 @@
 """Global Research Studio persistence, versioning, and grounded analysis service."""
 
+from datetime import timedelta
 import re
 import uuid
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from sqlalchemy import and_, desc, func, select
+from sqlalchemy import and_, delete, desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import EntityNotFoundError, ValidationAppError
 from app.core.logging import logger
+from app.core.sanitizer import sanitize_null_bytes, sanitize_text
 from app.models.entities import (
     Document,
     DocumentEvidence,
     DocumentVersion,
     LearningResource,
     ResearchAnalysis,
+    ResearchQAMessage,
     ResourceSourceAssociation,
     StudyActivity,
     VisualAsset,
     utc_now,
 )
 from app.services.ai_cascade import ai_cascade
-from app.services.diagrams import extract_mermaid_blocks, sanitize_mermaid_source
-from app.services.rag import ValidatedCitation, validate_and_bind_citations
+from app.services.diagrams import extract_mermaid_blocks, normalize_mermaid_block, sanitize_mermaid_source
+from app.services.rag import RAGQueryResult, ValidatedCitation, rag_service, validate_and_bind_citations
 from app.services.retrieval import RetrievedEvidence, RetrievedVisualAsset
 from app.storage.local import storage_adapter
 
@@ -196,9 +199,7 @@ def format_evidence_preserving_fallback(
         })
 
     status_header = (
-        "> [!NOTE]\n"
-        "> **AI-enhanced analysis is temporarily unavailable.** "
-        "Showing a structured, evidence-preserving extraction of the uploaded paper.\n"
+        "AI synthesis is temporarily unavailable — showing a structured extraction grounded in your paper."
     )
 
     doc_title = doc.display_name
@@ -222,7 +223,8 @@ def format_evidence_preserving_fallback(
             f"- **Document Title:** {doc_title}",
             f"- **Source File:** `{doc_fname}` (Version {v_num})",
             f"- **Verified Evidence:** Indexed across {len(cleaned_chunks)} document passages [EV-1].",
-            f"- **Research Domain:** Grounded in primary extracted sections.\n",
+            (f"- **Abstract / Overview:** {abstract_text[:500]} [EV-1]\n"
+             if abstract_text else "- **Research Domain:** Grounded in primary extracted sections.\n"),
             "### 2. Research Problem & Motivation",
             f"- **Technical Challenge:** Grounded in author formulation from primary document text.",
             f"- **Motivation Context:** {cleaned_chunks[min(1, len(cleaned_chunks)-1)]['text'][:450]} [EV-2]\n",
@@ -301,12 +303,10 @@ def format_evidence_preserving_fallback(
 
     elif analysis_mode == "citations":
         clean_key = re.sub(r"[^a-zA-Z0-9]", "", doc_title)[:16] or "Paper"
-        year = str(doc.created_at.year) if doc.created_at else "2026"
         bibtex = (
             f"```bibtex\n"
-            f"@misc{{{clean_key}_{year},\n"
+            f"@misc{{{clean_key},\n"
             f'  title = "{doc_title}",\n'
-            f'  year = "{year}",\n'
             f'  note = "Extracted from {doc_fname}"\n'
             f"}}\n"
             f"```"
@@ -314,14 +314,14 @@ def format_evidence_preserving_fallback(
         sections = [
             status_header,
             "### 1. Formatted Academic Citations",
-            f"- **IEEE Style (Default):** \"{doc_title},\" `{doc_fname}`, {year}.",
-            f"- **APA 7th Edition:** {doc_title}. ({year}). `{doc_fname}`.",
-            f"- **MLA 9th Edition:** \"{doc_title}.\" `{doc_fname}`, {year}.\n",
+            f'- **IEEE Style (Default):** "{doc_title}," `{doc_fname}`.',
+            f"- **APA 7th Edition:** {doc_title}. (n.d.). `{doc_fname}`.",
+            f'- **MLA 9th Edition:** "{doc_title}." `{doc_fname}`.\n',
             "### 2. BibTeX Entry",
             bibtex,
             "\n### 3. Metadata Verification & Completeness",
             "- **Verified Fields Present in Evidence:** Title, Document Filename, Version Number, Ingestion Timestamp.",
-            "- **Missing / Unverified Fields:** Author list, Publication Venue, Volume/Issue, DOI, Page ranges (not stated in paper evidence and not fabricated).",
+            "- **Missing / Unverified Fields:** Author list, Publication Year, Publication Venue, Volume/Issue, DOI, Page ranges (not stated in paper evidence and not fabricated).",
             "- **Publication Status:** Extracted document record (unpublished project report or preprint format).",
         ]
         return "\n\n".join(sections)
@@ -436,12 +436,10 @@ def validate_and_normalize_research_output(raw_content: str, mode: str, doc: Doc
         has_bibtex = re.search(r"```bibtex[\s\S]*?```", content, re.IGNORECASE) or re.search(r"@(?:article|inproceedings|techreport|misc)\{[^,]+,", content)
         if not has_bibtex:
             clean_key = re.sub(r"[^a-zA-Z0-9]", "", doc_title)[:16] or "Paper"
-            year = str(doc.created_at.year) if doc.created_at else "2026"
             fallback_bib = (
                 f"```bibtex\n"
-                f"@misc{{{clean_key}_{year},\n"
+                f"@misc{{{clean_key},\n"
                 f'  title = "{doc_title}",\n'
-                f'  year = "{year}",\n'
                 f'  note = "Extracted from {doc.original_filename}"\n'
                 f"}}\n"
                 f"```"
@@ -687,6 +685,7 @@ class ResearchStudioService:
             raise EntityNotFoundError("Target document version not found")
 
         # 1. Reopen existing persisted completed analysis if not forcing regeneration
+        stale_fallback: Optional[ResearchAnalysis] = None
         if not force_regenerate:
             existing_stmt = (
                 select(ResearchAnalysis)
@@ -704,12 +703,18 @@ class ResearchStudioService:
             )
             existing = (await session.execute(existing_stmt)).scalar_one_or_none()
             if existing:
-                _, assocs, evs = await ResearchStudioService.get_analysis(
-                    session, user_id, existing.id, record_view=True
+                is_fallback_snapshot = (
+                    existing.model_provider == "evidence_fallback"
+                    or existing.model_name == "evidence_preserving_extraction"
                 )
-                citations = ResearchStudioService._citations_from_evidence(doc, evs, assets)
-                va_dtos = ResearchStudioService._visual_dtos_from_assets(doc, assets[:4])
-                return existing, citations, va_dtos, True
+                if not is_fallback_snapshot:
+                    _, assocs, evs = await ResearchStudioService.get_analysis(
+                        session, user_id, existing.id, record_view=True
+                    )
+                    citations = ResearchStudioService._citations_from_evidence(doc, evs, assets)
+                    va_dtos = ResearchStudioService._visual_dtos_from_assets(doc, assets[:4])
+                    return existing, citations, va_dtos, True
+                stale_fallback = existing
 
         # 2. Fetch evidence for this exact document version with feature-aware selection
         all_ev_stmt = (
@@ -722,43 +727,7 @@ class ResearchStudioService:
         if not all_evidences:
             raise ValidationAppError("No evidence chunks extracted for this paper version.")
 
-        evidences = select_feature_evidence(all_evidences, analysis_mode)
-
-        # Determine next revision number
-        rev_stmt = select(func.coalesce(func.max(ResearchAnalysis.revision_number), 0)).where(
-            and_(
-                ResearchAnalysis.document_id == doc.id,
-                ResearchAnalysis.document_version_id == target_version.id,
-                ResearchAnalysis.analysis_mode == analysis_mode,
-            )
-        )
-        next_rev = int((await session.execute(rev_stmt)).scalar() or 0) + 1
-
-        # Create LearningResource + ResearchAnalysis record
-        resource = LearningResource(
-            user_id=user_id,
-            subject_id=None,
-            resource_type="research_analysis",
-            title=f"{doc.display_name} — {analysis_mode.title()} (v{target_version.version_number} rev {next_rev})",
-            generation_status="processing",
-            generation_parameters={"analysis_mode": analysis_mode, "revision": next_rev},
-            source_snapshot={"document_id": str(doc.id), "version_id": str(target_version.id)},
-        )
-        session.add(resource)
-        await session.flush()
-
-        analysis = ResearchAnalysis(
-            user_id=user_id,
-            document_id=doc.id,
-            document_version_id=target_version.id,
-            resource_id=resource.id,
-            analysis_mode=analysis_mode,
-            revision_number=next_rev,
-            status="processing",
-            generation_parameters={"analysis_mode": analysis_mode, "version_number": target_version.version_number},
-        )
-        session.add(analysis)
-        await session.flush()
+        evidences = select_feature_evidence(all_evidences, analysis_mode)[:14]
 
         # Build retrieved evidence list for strict citation validation
         asset_by_id = {a.id: a for a in assets}
@@ -809,16 +778,16 @@ class ResearchStudioService:
             loc = f"Page {ev.page_number}" if ev.page_number else "Section"
             context_lines.append(f"[EV-{idx + 1}] ({doc.original_filename}, {loc}, {ev.source_origin}):\n{ev.content}")
 
-        # Attach up to 2 figure/diagram assets when analyzing breakdown/methodology
+        # Attach 1 primary figure/diagram asset (<= 1.5 MB) when analyzing breakdown/methodology
         images_payload: List[Dict[str, Any]] = []
         if analysis_mode in ("breakdown", "methodology"):
             fig_assets = [a for a in assets if a.asset_type != "page_render"] or assets[:1]
-            for fa in fig_assets[:2]:
+            for fa in fig_assets[:1]:
                 try:
                     if storage_adapter.exists(fa.storage_key):
-                        images_payload.append(
-                            {"mime_type": fa.mime_type, "data": await storage_adapter.read_bytes(fa.storage_key)}
-                        )
+                        raw_img = await storage_adapter.read_bytes(fa.storage_key)
+                        if len(raw_img) <= 1_500_000:
+                            images_payload.append({"mime_type": fa.mime_type, "data": raw_img})
                 except Exception:
                     pass
 
@@ -839,13 +808,20 @@ class ResearchStudioService:
                 images=images_payload if images_payload else None,
                 gemini_api_key=gemini_api_key,
                 groq_api_key=groq_api_key,
-                timeout_seconds=60.0,
+                timeout_seconds=75.0,
             )
             raw_content = ai_resp.text
             provider = ai_resp.provider
             model_name = ai_resp.model
         except Exception as exc:
             logger.warning(f"AI cascade fallback during research analysis ({exc}); producing evidence-preserving academic fallback")
+            if stale_fallback is not None:
+                _, _, evs = await ResearchStudioService.get_analysis(
+                    session, user_id, stale_fallback.id, record_view=True
+                )
+                citations = ResearchStudioService._citations_from_evidence(doc, evs, assets)
+                va_dtos = ResearchStudioService._visual_dtos_from_assets(doc, assets[:4])
+                return stale_fallback, citations, va_dtos, True
             raw_content = format_evidence_preserving_fallback(
                 doc=doc,
                 target_version=target_version,
@@ -854,6 +830,41 @@ class ResearchStudioService:
             )
             provider = "evidence_fallback"
             model_name = "evidence_preserving_extraction"
+
+        # Determine next revision number & persist LearningResource + ResearchAnalysis
+        rev_stmt = select(func.coalesce(func.max(ResearchAnalysis.revision_number), 0)).where(
+            and_(
+                ResearchAnalysis.document_id == doc.id,
+                ResearchAnalysis.document_version_id == target_version.id,
+                ResearchAnalysis.analysis_mode == analysis_mode,
+            )
+        )
+        next_rev = int((await session.execute(rev_stmt)).scalar() or 0) + 1
+
+        resource = LearningResource(
+            user_id=user_id,
+            subject_id=None,
+            resource_type="research_analysis",
+            title=f"{doc.display_name} — {analysis_mode.title()} (v{target_version.version_number} rev {next_rev})",
+            generation_status="processing",
+            generation_parameters={"analysis_mode": analysis_mode, "revision": next_rev},
+            source_snapshot={"document_id": str(doc.id), "version_id": str(target_version.id)},
+        )
+        session.add(resource)
+        await session.flush()
+
+        analysis = ResearchAnalysis(
+            user_id=user_id,
+            document_id=doc.id,
+            document_version_id=target_version.id,
+            resource_id=resource.id,
+            analysis_mode=analysis_mode,
+            revision_number=next_rev,
+            status="processing",
+            generation_parameters={"analysis_mode": analysis_mode, "version_number": target_version.version_number},
+        )
+        session.add(analysis)
+        await session.flush()
 
         # Validate and normalize research output (validates schema, injects missing blocks, sanitizes Mermaid)
         raw_content = validate_and_normalize_research_output(raw_content, analysis_mode, doc)
@@ -979,6 +990,187 @@ class ResearchStudioService:
             )
             for a in assets
         ]
+
+    @staticmethod
+    def _resolve_target_version(
+        doc: Document,
+        document_version_id: Optional[uuid.UUID] = None,
+    ) -> DocumentVersion:
+        if document_version_id is not None:
+            ver = next((v for v in doc.versions if v.id == document_version_id), None)
+        else:
+            ver = next(
+                (v for v in doc.versions if v.version_number == doc.active_version_number),
+                doc.versions[0] if doc.versions else None,
+            )
+        if not ver:
+            raise EntityNotFoundError("Target document version not found")
+        return ver
+
+    @staticmethod
+    async def list_qa_messages(
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        document_id: uuid.UUID,
+        document_version_id: Optional[uuid.UUID] = None,
+    ) -> List[ResearchQAMessage]:
+        doc, _, _ = await ResearchStudioService.get_paper(session, user_id, document_id)
+        target_version = ResearchStudioService._resolve_target_version(doc, document_version_id)
+        stmt = (
+            select(ResearchQAMessage)
+            .where(
+                and_(
+                    ResearchQAMessage.user_id == user_id,
+                    ResearchQAMessage.document_id == doc.id,
+                    ResearchQAMessage.document_version_id == target_version.id,
+                )
+            )
+            .order_by(ResearchQAMessage.created_at.asc(), ResearchQAMessage.id.asc())
+        )
+        return list((await session.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def create_qa_turn(
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        document_id: uuid.UUID,
+        query: str,
+        document_version_id: Optional[uuid.UUID] = None,
+        conversation: Optional[Sequence[Dict[str, str]]] = None,
+        gemini_api_key: Optional[str] = None,
+        groq_api_key: Optional[str] = None,
+    ) -> tuple[ResearchQAMessage, ResearchQAMessage, RAGQueryResult]:
+        clean_query = sanitize_text(query).strip()
+        if not clean_query:
+            raise ValidationAppError("Question is required")
+
+        doc, _, _ = await ResearchStudioService.get_paper(session, user_id, document_id)
+        if doc.processing_status != "completed":
+            raise ValidationAppError(
+                f"Research paper is currently '{doc.processing_status}'. Wait until processing completes before querying."
+            )
+        target_version = ResearchStudioService._resolve_target_version(doc, document_version_id)
+
+        rag_res = await rag_service.answer_question(
+            session,
+            user_id=user_id,
+            query=clean_query,
+            document_id=doc.id,
+            document_version_id=target_version.id,
+            conversation=conversation or [],
+            gemini_api_key=gemini_api_key,
+            groq_api_key=groq_api_key,
+        )
+
+        citations_payload = sanitize_null_bytes(
+            [
+                {
+                    "evidence_id": str(c.evidence_id),
+                    "document_id": str(c.document_id),
+                    "document_version_id": str(c.document_version_id),
+                    "filename": c.filename,
+                    "page_number": c.page_number,
+                    "slide_number": c.slide_number,
+                    "element_id": c.element_id,
+                    "element_type": c.element_type,
+                    "source_origin": c.source_origin,
+                    "bounding_box": c.bounding_box,
+                    "excerpt": c.excerpt,
+                    "score": c.score,
+                    "visual_asset_id": str(c.visual_asset_id) if c.visual_asset_id else None,
+                    "visual_asset_url": c.visual_asset_url,
+                    "citation_tag": c.citation_tag,
+                    "validation_status": c.validation_status,
+                }
+                for c in rag_res.citations
+            ]
+        )
+        visuals_payload = sanitize_null_bytes(
+            [
+                {
+                    "id": str(v.asset_id),
+                    "document_id": str(v.document_id),
+                    "document_version_id": str(v.document_version_id),
+                    "document_filename": v.document_filename,
+                    "asset_type": v.asset_type,
+                    "page_number": v.page_number,
+                    "slide_number": v.slide_number,
+                    "width": v.width,
+                    "height": v.height,
+                    "bounding_box": v.bounding_box,
+                    "caption": v.caption,
+                    "ocr_text": v.ocr_text,
+                    "mime_type": v.mime_type,
+                    "url": v.url,
+                }
+                for v in rag_res.visual_assets
+            ]
+        )
+
+        now_user = utc_now()
+        now_assistant = now_user + timedelta(microseconds=1000)
+
+        try:
+            user_msg = ResearchQAMessage(
+                user_id=user_id,
+                document_id=doc.id,
+                document_version_id=target_version.id,
+                role="user",
+                content=clean_query,
+                citations_json=[],
+                visuals_json=[],
+                confidence=None,
+                is_fallback=False,
+                created_at=now_user,
+            )
+            assistant_msg = ResearchQAMessage(
+                user_id=user_id,
+                document_id=doc.id,
+                document_version_id=target_version.id,
+                role="assistant",
+                content=sanitize_text(rag_res.answer),
+                citations_json=citations_payload,
+                visuals_json=visuals_payload,
+                confidence=rag_res.confidence,
+                is_fallback=(rag_res.provider == "evidence_fallback"),
+                created_at=now_assistant,
+            )
+            session.add_all([user_msg, assistant_msg])
+            await session.flush()
+            await session.commit()
+            await session.refresh(user_msg)
+            await session.refresh(assistant_msg)
+            return user_msg, assistant_msg, rag_res
+        except Exception:
+            await session.rollback()
+            raise
+
+    @staticmethod
+    async def clear_qa_messages(
+        session: AsyncSession,
+        *,
+        user_id: uuid.UUID,
+        document_id: uuid.UUID,
+        document_version_id: Optional[uuid.UUID] = None,
+    ) -> int:
+        doc, _, _ = await ResearchStudioService.get_paper(session, user_id, document_id)
+        target_version = ResearchStudioService._resolve_target_version(doc, document_version_id)
+        try:
+            stmt = delete(ResearchQAMessage).where(
+                and_(
+                    ResearchQAMessage.user_id == user_id,
+                    ResearchQAMessage.document_id == doc.id,
+                    ResearchQAMessage.document_version_id == target_version.id,
+                )
+            )
+            result = await session.execute(stmt)
+            await session.commit()
+            return int(result.rowcount or 0)
+        except Exception:
+            await session.rollback()
+            raise
 
 
 research_service = ResearchStudioService()
