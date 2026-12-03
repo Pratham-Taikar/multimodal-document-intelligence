@@ -1,5 +1,5 @@
 const DEFAULT_PROVIDER_ORDER = ['gemini', 'groq', 'openrouter', 'minimax', 'ollama'];
-const TRANSIENT_STATUS_CODES = new Set([429, 500, 502, 503]);
+const TRANSIENT_STATUS_CODES = new Set([408, 429, 500, 502, 503]);
 const DEFAULT_OPENROUTER_MODEL = 'google/gemini-2.0-flash-exp:free';
 const DEFAULT_OPENROUTER_FALLBACK_MODELS = [
   'meta-llama/llama-3.3-70b-instruct:free',
@@ -7,11 +7,18 @@ const DEFAULT_OPENROUTER_FALLBACK_MODELS = [
   'google/gemma-2-9b-it:free',
   'mistralai/mistral-7b-instruct:free'
 ];
-const DEFAULT_GROQ_MODEL = 'llama-3.1-8b-instant';
-const DEFAULT_GROQ_FALLBACK_MODELS = [
+const GROQ_MODEL_CASCADE = [
+  'openai/gpt-oss-120b',
+  'openai/gpt-oss-20b',
+  'qwen/qwen3.8-27b'
+];
+const DEFAULT_GROQ_MODEL = GROQ_MODEL_CASCADE[0];
+const DEFAULT_GROQ_FALLBACK_MODELS = GROQ_MODEL_CASCADE.slice(1);
+const DEPRECATED_GROQ_MODELS = new Set([
+  'llama-3.1-8b-instant',
   'llama-3.3-70b-versatile',
   'gemma2-9b-it'
-];
+]);
 const DEFAULT_OLLAMA_MODEL = 'llama3.2:1b';
 const DEFAULT_MINIMAX_MODEL = 'MiniMax-Text-01';
 
@@ -117,32 +124,140 @@ function hasProviderKey(provider, options = {}) {
   return false;
 }
 
-function responseError(provider, response) {
-  const error = new Error(`${provider} returned HTTP ${response.status}`);
+function redactSecrets(text, extraSecrets = []) {
+  let out = String(text || '');
+  for (const secret of extraSecrets) {
+    if (secret && String(secret).length >= 6) {
+      out = out.split(String(secret)).join('[REDACTED]');
+    }
+  }
+  return out
+    .replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]')
+    .replace(/(Bearer\s+)[A-Za-z0-9._\-]+/gi, '$1[REDACTED]')
+    .replace(/\b(AIza[0-9A-Za-z\-_]{10,}|AQ\.[0-9A-Za-z\-_]{10,}|gsk_[0-9A-Za-z\-_]{10,}|sk-[0-9A-Za-z\-_]{10,})\b/g, '[REDACTED]');
+}
+
+async function fetchWithTimeout(url, fetchOptions = {}, timeoutMs = Number(process.env.AI_ATTEMPT_TIMEOUT_MS || 20000)) {
+  if (typeof AbortController === 'undefined' || !timeoutMs || timeoutMs <= 0) {
+    return fetch(url, fetchOptions);
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...fetchOptions, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const timeoutErr = new Error(`Request timed out after ${timeoutMs}ms`);
+      timeoutErr.code = 'ETIMEDOUT';
+      timeoutErr.status = 408;
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readErrorDetails(response, secrets = []) {
+  let rawText = '';
+  try {
+    if (typeof response.text === 'function') {
+      rawText = await response.text();
+    } else if (typeof response.json === 'function') {
+      rawText = JSON.stringify(await response.json());
+    }
+  } catch (_) {
+    rawText = '';
+  }
+
+  let parsed = null;
+  if (rawText) {
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (_) {
+      parsed = null;
+    }
+  }
+
+  const upstreamError = parsed?.error || parsed || {};
+  const upstreamMessage = redactSecrets(
+    typeof upstreamError === 'string'
+      ? upstreamError
+      : upstreamError.message || rawText || '',
+    secrets
+  ).trim();
+  const upstreamCode = upstreamError?.code || upstreamError?.status || upstreamError?.type;
+  return { upstreamMessage, upstreamCode };
+}
+
+function responseError(provider, response, details = {}) {
+  const detailSuffix = details.upstreamMessage
+    ? `: ${details.upstreamMessage.slice(0, 300)}`
+    : '';
+  const error = new Error(`${provider} returned HTTP ${response.status}${detailSuffix}`);
   error.status = response.status;
+  if (details.upstreamCode) error.upstreamCode = details.upstreamCode;
+  if (details.upstreamMessage) error.upstreamMessage = details.upstreamMessage;
   return error;
 }
 
-async function readJsonResponse(provider, response) {
-  if (!response.ok) throw responseError(provider, response);
+async function readJsonResponse(provider, response, secrets = []) {
+  if (!response.ok) {
+    const details = await readErrorDetails(response, secrets);
+    throw responseError(provider, response, details);
+  }
   return response.json();
 }
 
-const DEFAULT_GEMINI_MODEL = 'gemini-3.6-flash';
-const GEMINI_FALLBACK_MODELS = ['gemini-3.5-flash', 'gemini-3.1-flash-lite', 'gemini-3.8-flash', 'gemini-flash-latest'];
+const GEMINI_MODEL_CASCADE = [
+  'gemini-3.8-flash',
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.1-pro-preview'
+];
+const DEFAULT_GEMINI_MODEL = GEMINI_MODEL_CASCADE[0];
 
 function normalizeGeminiModel(rawModel) {
   if (!rawModel) return DEFAULT_GEMINI_MODEL;
   const cleaned = String(rawModel).trim().replace(/^models\//, '');
-  if (cleaned.includes('1.5') || cleaned.includes('2.5') || cleaned.includes('1.0') || cleaned.includes('2.0')) {
+  if (
+    !cleaned ||
+    cleaned.includes('1.5') ||
+    cleaned.includes('2.5') ||
+    cleaned.includes('1.0') ||
+    cleaned.includes('2.0') ||
+    cleaned === 'gemini-3.6-flash'
+  ) {
     return DEFAULT_GEMINI_MODEL;
   }
-  return cleaned || DEFAULT_GEMINI_MODEL;
+  return cleaned;
+}
+
+function normalizeGroqModel(rawModel) {
+  if (!rawModel) return DEFAULT_GROQ_MODEL;
+  const cleaned = String(rawModel).trim();
+  if (!cleaned || DEPRECATED_GROQ_MODELS.has(cleaned)) {
+    return DEFAULT_GROQ_MODEL;
+  }
+  return cleaned;
+}
+
+function buildGroqPayload(model, prompt, useJsonFormat = false) {
+  const promptText = String(prompt || '');
+  const payload = {
+    model,
+    messages: [{ role: 'user', content: promptText }],
+    temperature: 0.2
+  };
+  if (useJsonFormat && /\bjson\b/i.test(promptText)) {
+    payload.response_format = { type: 'json_object' };
+  }
+  return payload;
 }
 
 async function generateWithGemini(prompt, modelOverride, options = {}) {
   const primaryModel = normalizeGeminiModel(modelOverride || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL);
-  const modelsToTry = [primaryModel, ...GEMINI_FALLBACK_MODELS.filter(m => m !== primaryModel)];
+  const modelsToTry = [primaryModel, ...GEMINI_MODEL_CASCADE.filter(m => m !== primaryModel)];
   const keys = extractApiKeys([
     options.apiKey,
     options.geminiApiKey,
@@ -153,30 +268,36 @@ async function generateWithGemini(prompt, modelOverride, options = {}) {
   ]);
 
   if (keys.length === 0) {
-    throw new Error("Missing Gemini API Key. Please provide one in Dashboard or .env file.");
+    throw new Error('Missing Gemini API Key. Please provide one in Dashboard or .env file.');
   }
 
   let lastError;
-  for (let kIdx = 0; kIdx < keys.length; kIdx++) {
-    const apiKey = keys[kIdx];
-    let keyExhausted = false;
+  let keyCursor = 0;
 
-    for (const model of modelsToTry) {
+  for (const model of modelsToTry) {
+    for (let offset = 0; offset < keys.length; offset++) {
+      const kIdx = (keyCursor + offset) % keys.length;
+      const apiKey = keys[kIdx];
       try {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json'
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+        const response = await fetchWithTimeout(
+          url,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey
+            },
+            body: JSON.stringify({
+              contents: [{
+                parts: [{ text: prompt }]
+              }]
+            })
           },
-          body: JSON.stringify({
-            contents: [{
-              parts: [{ text: prompt }]
-            }]
-          })
-        });
+          options.timeoutMs
+        );
 
-        const data = await readJsonResponse('gemini', response);
+        const data = await readJsonResponse('gemini', response, keys);
         const text = data.candidates?.[0]?.content?.parts?.[0]?.text || '';
         return {
           text,
@@ -184,33 +305,52 @@ async function generateWithGemini(prompt, modelOverride, options = {}) {
         };
       } catch (err) {
         lastError = err;
-        const msg = String(err.message || '').toLowerCase();
-        if (err.status === 429 || err.status === 403 || msg.includes('quota') || msg.includes('resource_exhausted')) {
-          console.warn(`[Gemini] Key #${kIdx + 1} quota/rate-limited (status ${err.status}). Rotating to next key...`);
-          keyExhausted = true;
-          break; // Try next key
+        const msg = redactSecrets(err.message || '', keys).toLowerCase();
+        const status = getStatusCode(err);
+
+        if (status === 404) {
+          console.warn(`[Gemini] Model ${model} returned 404. Advancing to next model...`);
+          break;
         }
-        if (err.status === 404 || err.status === 503) {
-          continue; // Try next model on same key
+        if (
+          status === 429 ||
+          status === 403 ||
+          status === 401 ||
+          status === 503 ||
+          status === 408 ||
+          isTransientError(err) ||
+          msg.includes('quota') ||
+          msg.includes('resource_exhausted')
+        ) {
+          console.warn(`[Gemini] Model ${model} key #${kIdx + 1} failed (${status || err.code || 'transient'}). Rotating key and advancing model...`);
+          keyCursor = (kIdx + 1) % keys.length;
+          continue;
         }
+        if (status === 400) {
+          console.warn(`[Gemini] Model ${model} returned 400 (${redactSecrets(err.upstreamMessage || err.message, keys)}). Advancing model...`);
+          break;
+        }
+        err.cascadeExhausted = true;
         throw err;
       }
     }
+  }
 
-    if (keyExhausted && kIdx < keys.length - 1) {
-      continue;
+  if (lastError) {
+    lastError.cascadeExhausted = true;
+    if (!lastError.status) {
+      lastError.status = 429;
     }
+    throw lastError;
   }
-
-  if (lastError && !lastError.status) {
-    lastError.status = 429;
-  }
-  throw lastError || new Error("All Gemini keys and model endpoints failed.");
+  const exhaustedErr = new Error('All Gemini keys and model endpoints failed.');
+  exhaustedErr.cascadeExhausted = true;
+  throw exhaustedErr;
 }
 
 async function generateWithGroq(prompt, modelOverride, options = {}) {
-  const primaryModel = modelOverride || process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
-  const models = [primaryModel, ...DEFAULT_GROQ_FALLBACK_MODELS.filter(m => m !== primaryModel)];
+  const primaryModel = normalizeGroqModel(modelOverride || process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL);
+  const models = [primaryModel, ...GROQ_MODEL_CASCADE.filter(m => m !== primaryModel)];
   const keys = extractApiKeys([
     options.groqApiKey,
     options.groqApiKeys,
@@ -219,65 +359,84 @@ async function generateWithGroq(prompt, modelOverride, options = {}) {
   ]);
 
   if (keys.length === 0) {
-    throw new Error("Missing Groq API Key. Please provide one in Dashboard or .env file.");
+    throw new Error('Missing Groq API Key. Please provide one in Dashboard or .env file.');
   }
 
   const baseUrl = (process.env.GROQ_BASE_URL || 'https://api.groq.com/openai/v1').replace(/\/+$/, '');
+  const wantsJsonFormat = Boolean(options.jsonMode || /\bjson\b/i.test(String(prompt || '')));
   let lastError;
+  let keyCursor = 0;
 
-  for (let kIdx = 0; kIdx < keys.length; kIdx++) {
-    const apiKey = keys[kIdx];
-    let keyExhausted = false;
+  for (const model of models) {
+    for (let offset = 0; offset < keys.length; offset++) {
+      const kIdx = (keyCursor + offset) % keys.length;
+      const apiKey = keys[kIdx];
+      let allowJsonFormat = wantsJsonFormat;
 
-    for (const model of models) {
-      try {
-        const payload = {
-          model,
-          messages: [{ role: 'user', content: prompt }],
-          temperature: 0.2
-        };
+      for (let jsonAttempt = 0; jsonAttempt < 2; jsonAttempt++) {
+        try {
+          const payload = buildGroqPayload(model, prompt, allowJsonFormat);
+          const response = await fetchWithTimeout(
+            `${baseUrl}/chat/completions`,
+            {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`
+              },
+              body: JSON.stringify(payload)
+            },
+            options.timeoutMs
+          );
 
-        if (prompt.includes('JSON') || prompt.includes('questions')) {
-          payload.response_format = { type: 'json_object' };
+          const data = await readJsonResponse('groq', response, keys);
+          return {
+            text: data.choices?.[0]?.message?.content || '',
+            model: data.model || model
+          };
+        } catch (err) {
+          lastError = err;
+          const status = getStatusCode(err);
+
+          if (status === 400) {
+            console.warn('[Groq] HTTP 400 upstream error', {
+              model,
+              keyIndex: kIdx + 1,
+              code: err.upstreamCode || 'bad_request',
+              message: redactSecrets(err.upstreamMessage || err.message, keys)
+            });
+            if (allowJsonFormat && jsonAttempt === 0) {
+              allowJsonFormat = false;
+              continue;
+            }
+            break; // Model-specific 400 -> advance to next Groq model
+          }
+          if (status === 404) {
+            console.warn(`[Groq] Model ${model} returned 404. Advancing to next Groq model...`);
+            break;
+          }
+          if (status === 429 || status === 403 || status === 401 || status === 503 || status === 408 || isTransientError(err)) {
+            console.warn(`[Groq] Model ${model} key #${kIdx + 1} failed (${status || err.code || 'transient'}). Rotating key/model...`);
+            keyCursor = (kIdx + 1) % keys.length;
+            break;
+          }
+          err.cascadeExhausted = true;
+          throw err;
         }
-
-        const response = await fetch(`${baseUrl}/chat/completions`, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Authorization: `Bearer ${apiKey}`
-          },
-          body: JSON.stringify(payload)
-        });
-
-        const data = await readJsonResponse('groq', response);
-        return {
-          text: data.choices?.[0]?.message?.content || '',
-          model: data.model || model
-        };
-      } catch (err) {
-        lastError = err;
-        if (err.status === 429 || err.status === 403) {
-          console.warn(`[Groq] Key #${kIdx + 1} quota/rate-limited (status ${err.status}). Rotating to next key/provider...`);
-          keyExhausted = true;
-          break;
-        }
-        if (err.status === 404 || err.status === 503) {
-          continue;
-        }
-        throw err;
       }
     }
+  }
 
-    if (keyExhausted && kIdx < keys.length - 1) {
-      continue;
+  if (lastError) {
+    lastError.cascadeExhausted = true;
+    if (!lastError.status) {
+      lastError.status = 429;
     }
+    throw lastError;
   }
-
-  if (lastError && !lastError.status) {
-    lastError.status = 429;
-  }
-  throw lastError || new Error("All Groq keys and model endpoints failed.");
+  const exhaustedErr = new Error('All Groq keys and model endpoints failed.');
+  exhaustedErr.cascadeExhausted = true;
+  throw exhaustedErr;
 }
 
 async function generateWithOllama(prompt, modelOverride) {
@@ -396,9 +555,9 @@ async function generateText(prompt, options = {}) {
 
     let model;
     if (provider === 'gemini') {
-      model = options.models?.[provider] || options.model || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL;
+      model = normalizeGeminiModel(options.models?.[provider] || options.model || process.env.GEMINI_MODEL || DEFAULT_GEMINI_MODEL);
     } else if (provider === 'groq') {
-      model = options.models?.[provider] || options.model || process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
+      model = normalizeGroqModel(options.models?.[provider] || options.model || process.env.GROQ_MODEL || DEFAULT_GROQ_MODEL);
     } else if (provider === 'openrouter') {
       model = getOpenRouterModels()[0];
     } else if (provider === 'ollama') {
@@ -416,18 +575,26 @@ async function generateText(prompt, options = {}) {
       try {
         const result = await generate(prompt, model, options);
         const text = typeof result === 'string' ? result : result.text;
+        const successfulModel = typeof result === 'string' ? model : (result.model || model);
         console.info('AI provider success', {
           provider,
           model,
-          successfulModel: typeof result === 'string' ? model : result.model,
+          successfulModel,
           retryCount
         });
+        if (typeof options.onMeta === 'function') {
+          options.onMeta({ provider, model: successfulModel });
+        }
         return text;
       } catch (error) {
-        const retryable = isTransientError(error);
+        const retryable = isTransientError(error) || Boolean(error?.cascadeExhausted);
         const providerError = new AIProviderError(provider, error, retryable);
         logFailure(provider, model, retryCount, providerError);
         failures.push(providerError);
+
+        if (error?.cascadeExhausted) {
+          break;
+        }
 
         if (!retryable) {
           throw new Error(`AI provider ${provider} failed with a non-retryable configuration or request error (${providerError.status || providerError.code || 'unknown'}).`);
@@ -466,37 +633,43 @@ Provide a clear, structured markdown summary so students can query, cite, and un
   ]);
 
   if (geminiKeys.length > 0) {
-    for (const key of geminiKeys) {
-      try {
-        const visionModel = process.env.GEMINI_VISION_MODEL || DEFAULT_GEMINI_MODEL;
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/${visionModel}:generateContent?key=${encodeURIComponent(key)}`;
-        const response = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{
-              parts: [
-                { text: prompt },
-                {
-                  inline_data: {
-                    mime_type: mimeType || 'image/png',
-                    data: base64Data
+    const visionModel = normalizeGeminiModel(process.env.GEMINI_VISION_MODEL || DEFAULT_GEMINI_MODEL);
+    const visionModels = [visionModel, ...GEMINI_MODEL_CASCADE.filter(m => m !== visionModel)];
+    for (const model of visionModels) {
+      for (const key of geminiKeys) {
+        try {
+          const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`;
+          const response = await fetchWithTimeout(url, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': key
+            },
+            body: JSON.stringify({
+              contents: [{
+                parts: [
+                  { text: prompt },
+                  {
+                    inline_data: {
+                      mime_type: mimeType || 'image/png',
+                      data: base64Data
+                    }
                   }
-                }
-              ]
-            }]
-          })
-        });
+                ]
+              }]
+            })
+          });
 
-        if (response.ok) {
-          const data = await response.json();
-          const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-          if (text) {
-            return `### 📊 Diagram Analysis & Visual Summary: ${filename}\n\n${text}`;
+          if (response.ok) {
+            const data = await response.json();
+            const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+            if (text) {
+              return `### 📊 Diagram Analysis & Visual Summary: ${filename}\n\n${text}`;
+            }
           }
+        } catch (err) {
+          console.warn(`Gemini vision attempt failed for ${filename} (${model}):`, redactSecrets(err.message, geminiKeys));
         }
-      } catch (err) {
-        console.warn(`Gemini vision attempt failed for ${filename}:`, err.message);
       }
     }
   }
@@ -554,5 +727,11 @@ module.exports = {
   generateText,
   analyzeImageWithAI,
   isTransientError,
-  setProviderImplementations
+  setProviderImplementations,
+  GEMINI_MODEL_CASCADE,
+  GROQ_MODEL_CASCADE,
+  normalizeGeminiModel,
+  normalizeGroqModel,
+  buildGroqPayload,
+  redactSecrets
 };

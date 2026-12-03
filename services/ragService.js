@@ -641,7 +641,7 @@ CONVERSATION HISTORY:\n`;
     const rawAnswer = await generateText(prompt, {
       apiKey: userApiKey,
       groqApiKey: userGroqApiKey,
-      models: { gemini: process.env.GEMINI_MODEL || 'gemini-1.5-flash' }
+      models: { gemini: process.env.GEMINI_MODEL }
     });
     let answer = formatCleanAnswer(rawAnswer);
 

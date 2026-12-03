@@ -3,25 +3,30 @@ const DocumentChunk = require('../models/DocumentChunk');
 const path = require('path');
 const fs = require('fs');
 
+function escapeRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // Create Subject
 exports.createSubject = async (req, res) => {
   try {
-    const { name } = req.body;
+    const cleanName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
 
-    if (!name) {
+    if (!cleanName) {
       return res.status(400).json({ message: 'Subject name required' });
     }
 
-    const subjectCount = await Subject.countDocuments({
-      userId: req.session.userId
+    const existing = await Subject.findOne({
+      userId: req.session.userId,
+      name: new RegExp(`^${escapeRegex(cleanName)}$`, 'i')
     });
 
-    if (subjectCount >= 3) {
-      return res.status(400).json({ message: 'Maximum 3 subjects allowed' });
+    if (existing) {
+      return res.status(400).json({ message: 'Subject already exists' });
     }
 
     const subject = await Subject.create({
-      name,
+      name: cleanName,
       userId: req.session.userId
     });
 

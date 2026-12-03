@@ -5,15 +5,223 @@ const MCQ_REQUESTED_COUNT_DEFAULT = 5;
 const MCQ_MAX_ATTEMPTS_DEFAULT = 3;
 const MCQ_VALID_CORRECT_VALUES = new Set(["A", "B", "C", "D"]);
 
+function extractJsonPayload(raw) {
+  if (typeof raw !== "string") throw new Error("Response is not a string");
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) throw new Error("Response is empty");
+
+  // 1. Direct parse
+  try {
+    return JSON.parse(trimmed);
+  } catch (_) {}
+
+  // 2. Strip markdown code fences if present
+  const fencedMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidates = [];
+  if (fencedMatch && fencedMatch[1]) {
+    candidates.push(fencedMatch[1].trim());
+  }
+  const fenceStripped = trimmed
+    .replace(/```json/gi, "")
+    .replace(/```/g, "")
+    .trim();
+  if (fenceStripped && !candidates.includes(fenceStripped)) {
+    candidates.push(fenceStripped);
+  }
+
+  for (const cand of candidates) {
+    try {
+      return JSON.parse(cand);
+    } catch (_) {}
+  }
+
+  // 3. Extract outermost balanced {...} or [...] JSON block from prose
+  const source = fenceStripped || trimmed;
+  for (let start = 0; start < source.length; start += 1) {
+    const openChar = source[start];
+    if (openChar !== "{" && openChar !== "[") continue;
+    const closeChar = openChar === "{" ? "}" : "]";
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < source.length; i += 1) {
+      const ch = source[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+      } else if (ch === openChar) {
+        depth += 1;
+      } else if (ch === closeChar) {
+        depth -= 1;
+        if (depth === 0) {
+          const slice = source.slice(start, i + 1);
+          try {
+            return JSON.parse(slice);
+          } catch (_) {
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  throw new Error("Could not extract valid JSON payload");
+}
+
 function cleanMCQText(raw) {
   if (typeof raw !== "string") throw new Error("MCQ response is not a string");
   let cleanText = raw.trim();
   if (cleanText.length === 0) throw new Error("MCQ response is empty");
   cleanText = cleanText.replace(/```json/gi, "");
   cleanText = cleanText.replace(/```/g, "");
-  cleanText = cleanText.replace(/^\s*[^{]*/, "");
-  cleanText = cleanText.replace(/[^}]*\s*$/, "");
-  return cleanText;
+  return cleanText.trim();
+}
+
+function normalizeMCQItem(rawItem, defaultCitation = "notes.pdf") {
+  if (!rawItem || typeof rawItem !== "object") return rawItem;
+  const item = { ...rawItem };
+
+  if (typeof item.question !== "string" || !item.question.trim()) {
+    const altQ = item.prompt ?? item.stem ?? item.title;
+    if (typeof altQ === "string") item.question = altQ;
+  }
+
+  if (!Array.isArray(item.options)) {
+    if (Array.isArray(item.choices)) {
+      item.options = item.choices;
+    } else if (item.options && typeof item.options === "object") {
+      item.options = ["A", "B", "C", "D"]
+        .filter((k) => item.options[k] !== undefined)
+        .map((k) => `${k}) ${String(item.options[k]).trim()}`);
+    }
+  }
+
+  if (item.correct === undefined || item.correct === null || item.correct === "") {
+    const alias =
+      item.correctAnswer ??
+      item.correct_answer ??
+      item.answer ??
+      item.correctOption ??
+      item.correct_option;
+    if (alias !== undefined && alias !== null) {
+      if (typeof alias === "string") {
+        const trimmedAlias = alias.trim();
+        const letterMatch =
+          trimmedAlias.match(/^(?:option\s*)?([A-D])(?:\s*[\).:\-]|$)/i) ||
+          trimmedAlias.match(/^([A-D])$/i);
+        if (letterMatch) {
+          item.correct = letterMatch[1].toUpperCase();
+        } else if (Array.isArray(item.options)) {
+          const matchedIdx = item.options.findIndex((opt) => {
+            const cleanedOpt = String(opt || "")
+              .replace(/^[A-D]\s*[\).:\-]\s*/i, "")
+              .trim()
+              .toLowerCase();
+            return cleanedOpt === trimmedAlias.toLowerCase();
+          });
+          item.correct =
+            matchedIdx >= 0 && matchedIdx < 4
+              ? ["A", "B", "C", "D"][matchedIdx]
+              : trimmedAlias;
+        } else {
+          item.correct = trimmedAlias;
+        }
+      } else {
+        item.correct = alias;
+      }
+    }
+  }
+
+  if (typeof item.explanation !== "string" || !item.explanation.trim()) {
+    const altExp = item.rationale ?? item.reason;
+    if (typeof altExp === "string" && altExp.trim()) {
+      item.explanation = altExp.trim();
+    }
+  }
+
+  if (typeof item.citation !== "string" || !item.citation.trim()) {
+    const altCite = item.source ?? item.reference;
+    item.citation =
+      typeof altCite === "string" && altCite.trim()
+        ? altCite.trim()
+        : defaultCitation;
+  }
+
+  return item;
+}
+
+function normalizeShortAnswerItems(parsed, defaultCitation = "Subject Notes") {
+  const rawList =
+    parsed && Array.isArray(parsed.questions)
+      ? parsed.questions
+      : parsed && Array.isArray(parsed.shortAnswers)
+        ? parsed.shortAnswers
+        : parsed && Array.isArray(parsed.short_answers)
+          ? parsed.short_answers
+          : parsed && Array.isArray(parsed.items)
+            ? parsed.items
+            : Array.isArray(parsed)
+              ? parsed
+              : null;
+
+  if (!Array.isArray(rawList)) return [];
+
+  const normalized = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    const question = String(
+      item.question ?? item.prompt ?? item.stem ?? item.q ?? "",
+    ).trim();
+
+    let answer = String(
+      item.answer ??
+        item.expectedAnswer ??
+        item.expected_answer ??
+        item.sampleAnswer ??
+        item.sample_answer ??
+        item.modelAnswer ??
+        item.model_answer ??
+        "",
+    ).trim();
+
+    const rawKeyPoints = item.keyPoints ?? item.key_points;
+    let keyPoints;
+    if (Array.isArray(rawKeyPoints)) {
+      keyPoints = rawKeyPoints.map((kp) => String(kp || "").trim()).filter(Boolean);
+      if (!answer && keyPoints.length > 0) {
+        answer = keyPoints.join("; ");
+      }
+    } else if (typeof rawKeyPoints === "string" && rawKeyPoints.trim()) {
+      keyPoints = [rawKeyPoints.trim()];
+      if (!answer) {
+        answer = rawKeyPoints.trim();
+      }
+    }
+
+    const citation = String(
+      item.citation ?? item.source ?? item.reference ?? defaultCitation,
+    ).trim() || defaultCitation;
+
+    if (!question || !answer) continue;
+
+    const entry = { question, answer, citation };
+    if (keyPoints && keyPoints.length > 0) {
+      entry.keyPoints = keyPoints;
+    }
+    normalized.push(entry);
+  }
+
+  return normalized;
 }
 
 function normalizeQuestionText(text) {
@@ -109,7 +317,7 @@ ${context}
 
 Generate exactly ${requestedCount} multiple-choice questions based on the notes above.
 
-Return ONLY a JSON object in this format (no markdown, no extra text):
+Return ONLY valid JSON matching this exact schema (no markdown fences, no extra text):
 {
   "questions": [
     {
@@ -132,20 +340,24 @@ Rules:
 7. Every question must have a unique question text.`;
 }
 
-async function generateMCQs(subjectId, userId, subjectName) {
+async function generateMCQs(subjectId, userId, subjectName, options = {}) {
   try {
     console.log("=== MCQ Generation Started ===");
 
-    const allChunks = await DocumentChunk.find({
-      subjectId,
-      userId,
-    }).lean();
+    const allChunks = Array.isArray(options?.chunks)
+      ? options.chunks
+      : await DocumentChunk.find({
+          subjectId,
+          userId,
+        }).lean();
 
     if (allChunks.length === 0) {
       return { error: "No documents found for this subject" };
     }
 
-    const user = await require("../models/User").findById(userId).lean().catch(() => null);
+    const user = userId
+      ? await require("../models/User").findById(userId).lean().catch(() => null)
+      : null;
     const userApiKey = user?.customApiKey;
     const userGroqApiKey = user?.customGroqApiKey;
 
@@ -189,9 +401,11 @@ async function generateMCQs(subjectId, userId, subjectName) {
         text = await generateText(prompt, {
           apiKey: userApiKey,
           groqApiKey: userGroqApiKey,
-          models: {
-            gemini: process.env.GEMINI_MCQ_MODEL || "gemini-1.5-flash",
-          },
+          jsonMode: true,
+          models: process.env.GEMINI_MCQ_MODEL
+            ? { gemini: process.env.GEMINI_MCQ_MODEL }
+            : undefined,
+          onMeta: options?.onMeta,
         });
       } catch (providerError) {
         lastErrors = [`AI provider error: ${providerError.message}`];
@@ -201,14 +415,21 @@ async function generateMCQs(subjectId, userId, subjectName) {
 
       try {
         lastRaw = text;
-        const cleanText = cleanMCQText(text);
-        const parsed = JSON.parse(cleanText);
-        const questions =
+        const parsed = extractJsonPayload(text);
+        const rawQuestions =
           parsed && Array.isArray(parsed.questions)
             ? parsed.questions
-            : Array.isArray(parsed)
-              ? parsed
-              : null;
+            : parsed && Array.isArray(parsed.mcqs)
+              ? parsed.mcqs
+              : parsed && Array.isArray(parsed.items)
+                ? parsed.items
+                : Array.isArray(parsed)
+                  ? parsed
+                  : null;
+        const defaultCite = relevantChunks[0]?.originalName || "notes.pdf";
+        const questions = Array.isArray(rawQuestions)
+          ? rawQuestions.map((q) => normalizeMCQItem(q, defaultCite))
+          : null;
         const validationErrors = validateMCQQuestions(
           questions,
           requestedCount,
@@ -243,73 +464,110 @@ async function generateMCQs(subjectId, userId, subjectName) {
   }
 }
 
-async function generateShortAnswer(subjectId, userId, subjectName) {
+async function generateShortAnswer(subjectId, userId, subjectName, options = {}) {
   try {
     console.log("=== Short Answer Generation Started ===");
 
-    const allChunks = await DocumentChunk.find({
-      subjectId,
-      userId,
-    }).lean();
-
-    if (allChunks.length === 0) {
-      return { error: "No documents found for this subject" };
+    let allChunks = [];
+    if (Array.isArray(options?.chunks)) {
+      allChunks = options.chunks;
+    } else if (subjectId) {
+      allChunks = await DocumentChunk.find({
+        subjectId,
+        userId,
+      }).lean().catch(() => []);
     }
 
-    const user = await require("../models/User").findById(userId).lean().catch(() => null);
+    const topicText = String(options?.topic || subjectName || "").trim();
+    const customContext = String(options?.context || "").trim();
+
+    if (allChunks.length === 0 && !topicText && !customContext) {
+      return { error: "No documents or topic provided for short-answer generation" };
+    }
+
+    const user = userId
+      ? await require("../models/User").findById(userId).lean().catch(() => null)
+      : null;
     const userApiKey = user?.customApiKey;
     const userGroqApiKey = user?.customGroqApiKey;
 
     const relevantChunks = allChunks.slice(0, 10);
+    const hasDocs = relevantChunks.length > 0;
+    const defaultCitation = hasDocs
+      ? (relevantChunks[0]?.originalName || "Subject Notes")
+      : `${topicText || "Subject"} (Topic Prompt)`;
 
-    const context = relevantChunks
-      .map(
-        (chunk, idx) =>
-          `Source ${idx + 1} from ${chunk.originalName}:\n${chunk.content}`,
-      )
-      .join("\n\n");
+    const context = hasDocs
+      ? relevantChunks
+          .map(
+            (chunk, idx) =>
+              `Source ${idx + 1} from ${chunk.originalName || "notes.pdf"}:\n${chunk.content}`,
+          )
+          .join("\n\n")
+      : (customContext || `Topic: ${topicText}`);
 
-    const prompt = `You are creating practice questions from study notes.
+    const sourceRule = hasDocs
+      ? "1. Base questions strictly on the provided notes\n2. Provide detailed answers (3-5 sentences)\n3. Cite the source filename"
+      : `1. Base questions on core concepts of the topic "${topicText}"\n2. Provide detailed answers (3-5 sentences)\n3. Set citation to "${defaultCitation}"`;
+
+    const prompt = `You are creating practice questions from study material.
 
 Context:
 ${context}
 
-Generate exactly 3 short-answer questions with detailed model answers based on the notes above.
+Generate exactly 3 short-answer questions with detailed model answers based on the context above.
 
-Return ONLY a JSON object in this format (no markdown, no extra text):
+Return ONLY valid JSON matching this exact schema (no markdown fences, no extra text):
 {
   "questions": [
     {
       "question": "question text here",
       "answer": "detailed model answer in 3-5 sentences",
-      "citation": "filename.pdf"
+      "citation": "${defaultCitation}"
     }
   ]
 }
 
 Rules:
-1. Base questions strictly on the provided notes
-2. Provide detailed answers (3-5 sentences)
-3. Cite the source filename`;
+${sourceRule}`;
 
-    const text = await generateText(prompt, {
-      apiKey: userApiKey,
-      groqApiKey: userGroqApiKey,
-      models: {
-        gemini: process.env.GEMINI_SHORT_ANSWER_MODEL || "gemini-1.5-flash",
-      },
-    });
+    const maxAttempts = Math.max(
+      1,
+      Math.min(3, Number(process.env.SHORT_ANSWER_MAX_ATTEMPTS || 2)),
+    );
+    let lastErrorMessage = "Unable to parse valid short-answer JSON";
 
-    let cleanText = text.trim();
-    cleanText = cleanText.replace(/```json/g, "");
-    cleanText = cleanText.replace(/```/g, "");
-    cleanText = cleanText.replace(/^\s*[^{]*/, "");
-    cleanText = cleanText.replace(/[^}]*\s*$/, "");
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let text;
+      try {
+        text = await generateText(prompt, {
+          apiKey: userApiKey,
+          groqApiKey: userGroqApiKey,
+          jsonMode: true,
+          models: process.env.GEMINI_SHORT_ANSWER_MODEL
+            ? { gemini: process.env.GEMINI_SHORT_ANSWER_MODEL }
+            : undefined,
+          onMeta: options?.onMeta,
+        });
+      } catch (providerErr) {
+        lastErrorMessage = providerErr.message;
+        continue;
+      }
 
-    const parsed = JSON.parse(cleanText);
+      try {
+        const parsed = extractJsonPayload(text);
+        const questions = normalizeShortAnswerItems(parsed, defaultCitation);
+        if (questions.length > 0) {
+          console.log("=== Short Answer Generation Success ===");
+          return { questions };
+        }
+        lastErrorMessage = "No valid short-answer questions found in JSON payload";
+      } catch (parseErr) {
+        lastErrorMessage = parseErr.message;
+      }
+    }
 
-    console.log("=== Short Answer Generation Success ===");
-    return parsed;
+    return { error: lastErrorMessage };
   } catch (error) {
     console.error("Error in generateShortAnswer:", error);
     return {
@@ -321,4 +579,7 @@ Rules:
 module.exports = {
   generateMCQs,
   generateShortAnswer,
+  extractJsonPayload,
+  normalizeMCQItem,
+  normalizeShortAnswerItems,
 };

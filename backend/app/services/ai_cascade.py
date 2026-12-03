@@ -11,6 +11,89 @@ from app.core.config import settings
 from app.core.logging import logger
 
 
+GEMINI_MODEL_CASCADE: tuple[str, ...] = (
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+)
+GROQ_MODEL_CASCADE: tuple[str, ...] = (
+    "openai/gpt-oss-120b",
+    "openai/gpt-oss-20b",
+    "qwen/qwen3.8-27b",
+)
+_DEPRECATED_GROQ_MODELS = {
+    "llama-3.1-8b-instant",
+    "llama-3.3-70b-versatile",
+    "gemma2-9b-it",
+}
+
+
+def _is_retired_gemini_model(model: Optional[str]) -> bool:
+    if not model:
+        return True
+    cleaned = str(model).strip().removeprefix("models/")
+    if not cleaned:
+        return True
+    return (
+        any(ver in cleaned for ver in ("1.0", "1.5", "2.0", "2.5"))
+        or cleaned == "gemini-3.6-flash"
+    )
+
+
+def _build_gemini_models(primary_model: Optional[str] = None) -> List[str]:
+    models: List[str] = []
+    if primary_model:
+        cleaned = str(primary_model).strip().removeprefix("models/")
+        if cleaned and not _is_retired_gemini_model(cleaned):
+            models.append(cleaned)
+    for candidate in GEMINI_MODEL_CASCADE:
+        if candidate not in models:
+            models.append(candidate)
+    return models
+
+
+def _build_groq_models(
+    primary_model: Optional[str] = None,
+    vision_model: Optional[str] = None,
+    *,
+    has_images: bool = False,
+) -> List[str]:
+    models: List[str] = []
+    if has_images and vision_model:
+        v_clean = str(vision_model).strip()
+        if v_clean and v_clean not in _DEPRECATED_GROQ_MODELS:
+            models.append(v_clean)
+    if primary_model:
+        p_clean = str(primary_model).strip()
+        if p_clean and p_clean not in _DEPRECATED_GROQ_MODELS and p_clean not in models:
+            models.append(p_clean)
+    for candidate in GROQ_MODEL_CASCADE:
+        if candidate not in models:
+            models.append(candidate)
+    return models
+
+
+def _extract_http_error_detail(resp: httpx.Response) -> tuple[Optional[int], str, str]:
+    status = resp.status_code
+    code = ""
+    message = ""
+    try:
+        body = resp.json()
+        err = body.get("error", body) if isinstance(body, dict) else {}
+        if isinstance(err, dict):
+            code = str(err.get("code") or err.get("status") or err.get("type") or "")
+            message = str(err.get("message") or "")
+        elif isinstance(err, str):
+            message = err
+    except Exception:
+        try:
+            message = (resp.text or "")[:240]
+        except Exception:
+            message = ""
+    return status, code, message.strip()
+
+
 @dataclass
 class AIResponse:
     """Result from an AI provider invocation."""
@@ -79,63 +162,56 @@ class AICascadeService:
                     if not gemini_keys:
                         continue
                     primary_model = settings.GEMINI_VISION_MODEL if has_images else settings.GEMINI_MODEL
-                    gemini_models: List[str] = []
-                    for candidate in (
-                        "gemini-3.1-flash-lite",
-                        "gemini-3-flash-preview",
-                        primary_model,
-                        "gemini-flash-latest",
-                        "gemini-2.5-flash",
-                    ):
-                        if candidate and candidate not in gemini_models:
-                            gemini_models.append(candidate)
+                    gemini_models = _build_gemini_models(primary_model)
+                    key_cursor = 0
 
-                    for m_idx, model in enumerate(gemini_models):
+                    for model in gemini_models:
                         if time.monotonic() >= deadline:
                             break
-                        retries = 1 if m_idx == 0 and settings.AI_MAX_RETRIES > 0 else 0
-                        for idx, key in enumerate(gemini_keys):
+                        for offset in range(len(gemini_keys)):
+                            idx = (key_cursor + offset) % len(gemini_keys)
+                            key = gemini_keys[idx]
                             try:
                                 text = await self._call_gemini(
-                                    client, key, model, prompt, images=images, max_retries=retries
+                                    client, key, model, prompt, images=images, max_retries=0
                                 )
                                 if text:
                                     return AIResponse(text=text, provider="gemini", model=model)
+                            except httpx.HTTPStatusError as exc:
+                                status = exc.response.status_code if exc.response is not None else None
+                                _, up_code, up_msg = (
+                                    _extract_http_error_detail(exc.response)
+                                    if exc.response is not None
+                                    else (None, "", "")
+                                )
+                                errors.append(f"gemini[{model}|key#{idx+1}]: HTTP {status}")
+                                logger.warning(
+                                    f"Gemini {model} key#{idx+1} failed (HTTP {status}, code={up_code or 'n/a'}): {up_msg[:180]}"
+                                )
+                                key_cursor = (idx + 1) % len(gemini_keys)
+                                if status == 404 or status == 400:
+                                    break
                             except Exception as exc:
                                 errors.append(f"gemini[{model}|key#{idx+1}]: {type(exc).__name__}")
                                 logger.warning(f"Gemini {model} key#{idx+1} failed: {type(exc).__name__}")
+                                key_cursor = (idx + 1) % len(gemini_keys)
 
                 elif provider == "groq":
                     if not groq_keys:
                         continue
-                    # If images are provided, try Groq vision model first, then healthy text fallbacks
-                    raw_models = (
-                        [
-                            settings.GROQ_VISION_MODEL,
-                            settings.GROQ_MODEL,
-                            "llama-3.3-70b-versatile",
-                            "openai/gpt-oss-120b",
-                            "openai/gpt-oss-20b",
-                            "qwen/qwen3.8-27b",
-                        ]
-                        if has_images
-                        else [
-                            settings.GROQ_MODEL,
-                            "llama-3.3-70b-versatile",
-                            "openai/gpt-oss-120b",
-                            "openai/gpt-oss-20b",
-                            "qwen/qwen3.8-27b",
-                        ]
+                    models_to_try = _build_groq_models(
+                        settings.GROQ_MODEL,
+                        settings.GROQ_VISION_MODEL,
+                        has_images=has_images,
                     )
-                    models_to_try: List[str] = []
-                    for m in raw_models:
-                        if m and m not in models_to_try:
-                            models_to_try.append(m)
+                    key_cursor = 0
                     for model in models_to_try:
                         if time.monotonic() >= deadline:
                             break
                         use_images = images if (has_images and "vision" in model.lower()) else None
-                        for idx, key in enumerate(groq_keys):
+                        for offset in range(len(groq_keys)):
+                            idx = (key_cursor + offset) % len(groq_keys)
+                            key = groq_keys[idx]
                             try:
                                 text = await self._call_openai_compat(
                                     client,
@@ -147,9 +223,24 @@ class AICascadeService:
                                 )
                                 if text:
                                     return AIResponse(text=text, provider="groq", model=model)
+                            except httpx.HTTPStatusError as exc:
+                                status = exc.response.status_code if exc.response is not None else None
+                                _, up_code, up_msg = (
+                                    _extract_http_error_detail(exc.response)
+                                    if exc.response is not None
+                                    else (None, "", "")
+                                )
+                                errors.append(f"groq[{model}]: HTTP {status}")
+                                logger.warning(
+                                    f"Groq {model} key#{idx+1} failed (HTTP {status}, code={up_code or 'n/a'}): {up_msg[:180]}"
+                                )
+                                key_cursor = (idx + 1) % len(groq_keys)
+                                if status in (400, 404):
+                                    break
                             except Exception as exc:
                                 errors.append(f"groq[{model}]: {type(exc).__name__}")
                                 logger.warning(f"Groq {model} failed: {type(exc).__name__}")
+                                key_cursor = (idx + 1) % len(groq_keys)
 
                 elif provider == "openrouter":
                     if not openrouter_keys:
@@ -259,6 +350,9 @@ class AICascadeService:
             "temperature": 0.2,
         }
         resp = await client.post(url, headers=headers, json=payload)
+        if resp.status_code >= 400:
+            status, up_code, up_msg = _extract_http_error_detail(resp)
+            logger.warning(f"OpenAI-compat {model} returned HTTP {status} (code={up_code or 'n/a'}): {up_msg[:180]}")
         resp.raise_for_status()
         data = resp.json()
         choices = data.get("choices") or []

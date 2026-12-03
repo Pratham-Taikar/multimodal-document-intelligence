@@ -359,3 +359,125 @@ test("16. RAG answer generation preserved unchanged", async function () {
   );
   assert.equal(result.citations[0].filename, "notes.pdf");
 });
+
+test("17. MCQ parser normalizes prose wrapper, top-level array, and correctAnswer/answer aliases", async function () {
+  setupMCQEnv({ count: 2, attempts: 1 });
+  const wrapped =
+    "Here is the valid JSON output:\n```json\n" +
+    JSON.stringify([
+      {
+        prompt: "What molecule absorbs light in photosynthesis?",
+        choices: ["A) Chlorophyll", "B) Hemoglobin", "C) Keratin", "D) Insulin"],
+        correctAnswer: "A) Chlorophyll",
+        rationale: "Chlorophyll is the primary photosynthetic pigment.",
+        source: "bio.pdf",
+      },
+      {
+        question: "Where do light reactions occur?",
+        options: {
+          A: "Mitochondria",
+          B: "Thylakoid membrane",
+          C: "Nucleus",
+          D: "Ribosome",
+        },
+        correct_answer: "B",
+        citation: "bio.pdf",
+      },
+    ]) +
+    "\n```\nLet me know if you need more.";
+  setupProvider(seq([wrapped]));
+
+  const result = await generateMCQs("sid", "uid", "Bio");
+  assert.equal(!!result.error, false, result.error);
+  assert.equal(result.questions.length, 2);
+  assert.equal(result.questions[0].correct, "A");
+  assert.equal(result.questions[1].correct, "B");
+  assert.equal(result.questions[1].options.length, 4);
+});
+
+test("18. Short-answer parser normalizes expectedAnswer, sampleAnswer, and keyPoints aliases", async function () {
+  DocumentChunk.find = function () {
+    return {
+      lean: async function () {
+        return mockChunks();
+      },
+    };
+  };
+  process.env.OPENROUTER_API_KEY = "test-key";
+  process.env.AI_MAX_RETRIES = "0";
+  setProviderImplementations({
+    openrouter: async function () {
+      return {
+        text:
+          "Sure, here is the JSON:\n" +
+          JSON.stringify({
+            shortAnswers: [
+              {
+                question: "Explain the light-dependent reactions.",
+                expectedAnswer: "They convert light energy into ATP and NADPH.",
+                source: "notes.pdf",
+              },
+              {
+                question: "What is the Calvin cycle?",
+                sampleAnswer: "It fixes CO2 into glucose in the stroma.",
+                keyPoints: ["Carbon fixation", "Stroma", "ATP/NADPH consumption"],
+              },
+            ],
+          }),
+        model: "mock",
+      };
+    },
+  });
+
+  const result = await generateShortAnswer("subject", "user", "Biology");
+  assert.equal(!!result.error, false, result.error);
+  assert.equal(result.questions.length, 2);
+  assert.equal(
+    result.questions[0].answer,
+    "They convert light energy into ATP and NADPH.",
+  );
+  assert.equal(
+    result.questions[1].answer,
+    "It fixes CO2 into glucose in the stroma.",
+  );
+  assert.deepEqual(result.questions[1].keyPoints, [
+    "Carbon fixation",
+    "Stroma",
+    "ATP/NADPH consumption",
+  ]);
+});
+
+test("19. Short-answer generation handles topic-only input without document chunks", async function () {
+  DocumentChunk.find = function () {
+    return {
+      lean: async function () {
+        return [];
+      },
+    };
+  };
+  process.env.OPENROUTER_API_KEY = "test-key";
+  process.env.AI_MAX_RETRIES = "0";
+  setProviderImplementations({
+    openrouter: async function (prompt) {
+      assert.equal(prompt.includes("Distributed Systems"), true);
+      assert.equal(/\bJSON\b/.test(prompt), true);
+      return {
+        text: JSON.stringify({
+          questions: [
+            {
+              question: "What does the CAP theorem state?",
+              answer: "A distributed data store cannot simultaneously guarantee consistency, availability, and partition tolerance.",
+              citation: "Distributed Systems (Topic Prompt)",
+            },
+          ],
+        }),
+        model: "mock",
+      };
+    },
+  });
+
+  const result = await generateShortAnswer(null, null, "Distributed Systems");
+  assert.equal(!!result.error, false, result.error);
+  assert.equal(result.questions.length, 1);
+  assert.equal(result.questions[0].citation, "Distributed Systems (Topic Prompt)");
+});

@@ -249,17 +249,32 @@
                             <p class="text-xs text-slate-400 mt-1">Generate concise revision points or in-depth study breakdowns from your notes.</p>
                         </div>
 
-                        <!-- Summary Type Buttons -->
-                        <div class="flex items-center gap-1 bg-[#0b0f19] p-1 rounded-xl border border-slate-800">
-                            <button onclick="requestSummary('short')" id="btn-sum-short" class="summary-type-btn active px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-sm">
-                                Rapid (3-5 Bullets)
-                            </button>
-                            <button onclick="requestSummary('medium')" id="btn-sum-medium" class="summary-type-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">
-                                Conceptual
-                            </button>
-                            <button onclick="requestSummary('detailed')" id="btn-sum-detailed" class="summary-type-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">
-                                Master Guide
-                            </button>
+                        <!-- Document Selector + Summary Type Buttons -->
+                        <div class="flex flex-wrap items-center gap-2.5">
+                            <div class="flex items-center gap-1.5 bg-[#0b0f19] border border-slate-800 rounded-xl px-2.5 py-1.5">
+                                <i class="fa-regular fa-file-lines text-indigo-400 text-xs flex-shrink-0"></i>
+                                <select id="summary-document-select" onchange="onSummaryDocumentChange()" aria-label="Target Document for Summary"
+                                    class="bg-transparent text-xs font-semibold text-slate-200 focus:outline-none cursor-pointer max-w-[200px] truncate pr-1">
+                                    <option value="all" class="bg-slate-900 text-slate-200">All Uploaded Documents</option>
+                                    <% if (subject && subject.notes && subject.notes.length > 0) { %>
+                                        <% subject.notes.forEach(note => { %>
+                                            <option value="<%= note._id || note.filename %>" class="bg-slate-900 text-slate-200"><%= note.originalName %></option>
+                                        <% }); %>
+                                    <% } %>
+                                </select>
+                            </div>
+
+                            <div class="flex items-center gap-1 bg-[#0b0f19] p-1 rounded-xl border border-slate-800">
+                                <button onclick="requestSummary('short')" id="btn-sum-short" class="summary-type-btn active px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white shadow-sm">
+                                    Rapid (3-5 Bullets)
+                                </button>
+                                <button onclick="requestSummary('medium')" id="btn-sum-medium" class="summary-type-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">
+                                    Conceptual
+                                </button>
+                                <button onclick="requestSummary('detailed')" id="btn-sum-detailed" class="summary-type-btn px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-400 hover:text-white">
+                                    Master Guide
+                                </button>
+                            </div>
                         </div>
                     </div>
 

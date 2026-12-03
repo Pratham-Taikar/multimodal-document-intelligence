@@ -48,9 +48,10 @@ Return ONLY valid JSON matching this schema (no markdown formatting, no extra co
     const raw = await generateText(prompt, {
       apiKey: userApiKey,
       groqApiKey: userGroqApiKey,
+      jsonMode: true,
       models: {
-        gemini: process.env.GEMINI_FLASHCARD_MODEL || 'gemini-2.5-flash',
-        groq: 'llama-3.1-8b-instant'
+        gemini: process.env.GEMINI_FLASHCARD_MODEL || process.env.GEMINI_MODEL,
+        groq: process.env.GROQ_MODEL
       }
     });
 

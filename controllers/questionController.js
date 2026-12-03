@@ -43,13 +43,14 @@ exports.generateShortAnswer = async (req, res) => {
       return res.status(404).json({ message: 'Subject not found' });
     }
 
-    if (subject.notes.length === 0) {
+    const topic = typeof req.body?.topic === 'string' ? req.body.topic.trim() : '';
+    if (subject.notes.length === 0 && !topic && !subject.name) {
       return res.status(400).json({ 
-        message: 'Please upload notes before generating questions' 
+        message: 'Please upload notes or provide a topic before generating questions' 
       });
     }
 
-    const result = await generateShortAnswer(subjectId, userId, subject.name);
+    const result = await generateShortAnswer(subjectId, userId, topic || subject.name, { topic });
 
     if (result.error) {
       return res.status(400).json({ message: result.error });

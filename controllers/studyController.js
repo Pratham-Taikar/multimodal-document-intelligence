@@ -6,7 +6,7 @@ const { analyzeResearchPaper } = require('../services/researchPaperService');
 exports.createSummary = async (req, res) => {
   try {
     const { subjectId } = req.params;
-    const { type } = req.body;
+    const { type, documentId } = req.body || {};
     const userId = req.session.userId;
 
     const subject = await Subject.findOne({ _id: subjectId, userId });
@@ -15,7 +15,24 @@ exports.createSummary = async (req, res) => {
       return res.status(400).json({ message: 'Please upload notes first to generate a summary.' });
     }
 
-    const result = await generateSummary(subjectId, userId, type || 'medium');
+    const rawDocId = documentId !== undefined && documentId !== null ? String(documentId).trim() : '';
+    let matchedNote = null;
+    if (rawDocId && rawDocId.toLowerCase() !== 'all') {
+      matchedNote = subject.notes.find(
+        (n) =>
+          (n._id && String(n._id) === rawDocId) ||
+          n.filename === rawDocId ||
+          n.originalName === rawDocId
+      );
+      if (!matchedNote) {
+        return res.status(404).json({ message: 'Selected document does not belong to this subject.' });
+      }
+    }
+
+    const result = await generateSummary(subjectId, userId, type || 'medium', {
+      documentId: matchedNote ? String(matchedNote._id || matchedNote.filename) : undefined,
+      note: matchedNote || undefined
+    });
     if (result.error) return res.status(400).json({ message: result.error });
 
     res.json(result);

@@ -35,8 +35,10 @@ exports.uploadDocuments = async (req, res) => {
       originalName: file.originalname
     }));
 
+    const startIdx = subject.notes.length;
     subject.notes.push(...newFiles);
     await subject.save();
+    const savedNotes = subject.notes.slice(startIdx);
 
     const userDoc = await User.findById(req.session.userId).lean().catch(() => null);
     let pgIdentity = null;
@@ -48,7 +50,10 @@ exports.uploadDocuments = async (req, res) => {
       }
     }
 
-    for (const file of files) {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const savedNote = savedNotes[i];
+      const noteId = savedNote && savedNote._id ? String(savedNote._id) : '';
       // 1. Index into canonical PostgreSQL + PyMuPDF + RapidOCR + VisualAsset pipeline
       if (pgIdentity && pgIdentity.subjectId) {
         try {
@@ -70,7 +75,8 @@ exports.uploadDocuments = async (req, res) => {
           file.buffer,
           file.originalname,
           subjectId,
-          req.session.userId
+          req.session.userId,
+          noteId
         );
         console.log(`Successfully processed: ${file.originalname}`);
       } catch (error) {
@@ -88,7 +94,7 @@ exports.uploadDocuments = async (req, res) => {
   }
 };
 
-async function processDocument(buffer, originalName, subjectId, userId) {
+async function processDocument(buffer, originalName, subjectId, userId, documentId = '') {
   const ext = path.extname(originalName).toLowerCase();
   const isImage = ['.png', '.jpg', '.jpeg', '.webp'].includes(ext);
   
@@ -123,6 +129,7 @@ async function processDocument(buffer, originalName, subjectId, userId) {
       await DocumentChunk.create({
         subjectId,
         userId,
+        documentId: documentId ? String(documentId) : '',
         filename: originalName,
         originalName,
         chunkIndex: chunk.chunkIndex,
@@ -147,6 +154,8 @@ exports.getDocuments = async (req, res) => {
     }
 
     const files = subject.notes.map(note => ({
+      id: note._id ? String(note._id) : note.filename,
+      documentId: note._id ? String(note._id) : note.filename,
       name: note.originalName,
       filename: note.filename,
       uploadedAt: note.uploadedAt
@@ -184,7 +193,12 @@ exports.deleteDocument = async (req, res) => {
     await DocumentChunk.deleteMany({
       subjectId,
       userId: req.session.userId,
-      filename: doc.filename
+      $or: [
+        ...(doc._id ? [{ documentId: String(doc._id) }] : []),
+        { filename: doc.filename },
+        { filename: doc.originalName },
+        { originalName: doc.originalName }
+      ]
     });
 
     subject.notes.splice(docIndex, 1);

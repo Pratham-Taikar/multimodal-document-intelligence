@@ -11,6 +11,7 @@ const documentChunkSchema = new mongoose.Schema({
     ref: 'User', 
     required: true 
   },
+  documentId: { type: String, default: '' },
   filename: { type: String, required: true },
   originalName: { type: String, required: true },
   chunkIndex: { type: Number, required: true },

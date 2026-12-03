@@ -331,6 +331,8 @@ async function loadDocuments() {
         if (counter) counter.innerText = `${files.length} document(s) uploaded`;
         if (headerCount) headerCount.innerText = `${files.length} File${files.length === 1 ? '' : 's'} Active`;
 
+        syncSummaryDocumentSelector(files);
+
         if (files.length === 0) {
             list.innerHTML = `
                 <div class="text-center py-6 text-slate-500 text-xs italic">
@@ -1683,6 +1685,48 @@ if (chatForm) {
 }
 
 // ---------------- TAB 2: Executive Summarizer (Modern Dark Tech Theme) ----------------
+function syncSummaryDocumentSelector(files) {
+    const select = document.getElementById("summary-document-select");
+    if (!select) return;
+    const prevValue = select.value || studioCache.get('summary', 'activeDocumentId') || 'all';
+    select.innerHTML = '';
+
+    const allOpt = document.createElement('option');
+    allOpt.value = 'all';
+    allOpt.textContent = 'All Uploaded Documents';
+    allOpt.className = 'bg-slate-900 text-slate-200';
+    select.appendChild(allOpt);
+
+    (Array.isArray(files) ? files : []).forEach(file => {
+        const opt = document.createElement('option');
+        opt.value = file.id || file.documentId || file.filename || file.name;
+        opt.textContent = file.name || file.originalName || file.filename || 'Document';
+        opt.className = 'bg-slate-900 text-slate-200';
+        select.appendChild(opt);
+    });
+
+    const hasPrev = Array.from(select.options).some(o => o.value === prevValue);
+    select.value = hasPrev ? prevValue : 'all';
+    studioCache.set('summary', 'activeDocumentId', select.value);
+}
+
+function getSelectedSummaryDocumentId() {
+    const select = document.getElementById("summary-document-select");
+    return (select && select.value) ? select.value : (studioCache.get('summary', 'activeDocumentId') || 'all');
+}
+
+function onSummaryDocumentChange() {
+    const docId = getSelectedSummaryDocumentId();
+    studioCache.set('summary', 'activeDocumentId', docId);
+    const activeType = studioCache.get('summary', 'activeType') || 'medium';
+    const cachedData = studioCache.get('summary', `${docId}:${activeType}`);
+    if (cachedData) {
+        renderSummaryData(activeType, cachedData);
+        return;
+    }
+    requestSummary(activeType);
+}
+
 function renderSummaryData(type, data) {
     const box = document.getElementById("summary-result-box");
     if (!box) return;
@@ -1690,18 +1734,22 @@ function renderSummaryData(type, data) {
     const sourcesPills = (data.sources && data.sources.length > 0) ? `
         <div class="mb-4 flex flex-wrap items-center gap-1.5 text-xs text-slate-400">
             <span class="font-bold text-[10px] uppercase text-indigo-400 font-mono">Sources:</span>
-            ${data.sources.map(s => `<span class="px-2 py-0.5 bg-[#0b0f19] border border-slate-700/80 rounded font-medium text-slate-200">${s}</span>`).join('')}
+            ${data.sources.map(s => `<span class="px-2 py-0.5 bg-[#0b0f19] border border-slate-700/80 rounded font-medium text-slate-200">${escapeHtml(s)}</span>`).join('')}
         </div>
     ` : '';
 
     const typeTitle = type === 'short' ? 'Rapid (3-5 Bullets)' : (type === 'medium' ? 'Conceptual Breakdown' : 'Master Study Guide');
+    const targetBadge = data.documentName && data.documentId && data.documentId !== 'all'
+        ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-mono truncate max-w-[180px]" title="${escapeHtml(data.documentName)}">${escapeHtml(data.documentName)}</span>`
+        : '';
 
     box.innerHTML = `
         <div>
-            <div class="flex items-center justify-between pb-3 mb-4 border-b border-slate-800">
-                <div class="flex items-center gap-2">
+            <div class="flex items-center justify-between pb-3 mb-4 border-b border-slate-800 gap-2 flex-wrap">
+                <div class="flex items-center gap-2 flex-wrap">
                     <span class="text-xs font-bold text-indigo-400 uppercase tracking-wider font-mono">${typeTitle}</span>
                     <span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-500/10 text-emerald-400 border border-emerald-500/20 font-mono">Ready</span>
+                    ${targetBadge}
                 </div>
                 <div class="flex items-center gap-2">
                     <button onclick="requestSummary('${type}', true)" title="Regenerate fresh summary from notes" class="inline-flex items-center gap-1.5 text-xs text-slate-400 hover:text-indigo-300 px-2.5 py-1 rounded-lg hover:bg-slate-800 transition-colors">
@@ -1728,8 +1776,16 @@ function renderSummaryData(type, data) {
 function restoreSummaryTab() {
     const cached = studioCache.get('summary');
     if (!cached) return;
+    const select = document.getElementById("summary-document-select");
+    const activeDocId = cached.activeDocumentId || getSelectedSummaryDocumentId();
+    if (select && activeDocId && Array.from(select.options).some(o => o.value === activeDocId)) {
+        select.value = activeDocId;
+    }
+    const resolvedDocId = getSelectedSummaryDocumentId();
     const activeType = cached.activeType || 'short';
-    if (cached[activeType]) {
+    const cacheKey = `${resolvedDocId}:${activeType}`;
+    const entry = cached[cacheKey] || (resolvedDocId === 'all' ? cached[activeType] : null);
+    if (entry) {
         ['short', 'medium', 'detailed'].forEach(t => {
             const b = document.getElementById(`btn-sum-${t}`);
             if (b) {
@@ -1740,7 +1796,7 @@ function restoreSummaryTab() {
                 }
             }
         });
-        renderSummaryData(activeType, cached[activeType]);
+        renderSummaryData(activeType, entry);
     }
 }
 
@@ -1759,14 +1815,22 @@ async function requestSummary(type = 'medium', forceRegenerate = false) {
         }
     });
 
+    const docId = getSelectedSummaryDocumentId();
+    const cacheKey = `${docId}:${type}`;
     studioCache.set('summary', 'activeType', type);
+    studioCache.set('summary', 'activeDocumentId', docId);
 
-    // If already generated and not forced to regenerate, render immediately from cache (0ms, 0 API calls)
-    const cachedData = studioCache.get('summary', type);
+    // If already generated for (subjectId, documentId, mode) and not forced to regenerate, render from cache
+    const cachedData = studioCache.get('summary', cacheKey);
     if (cachedData && !forceRegenerate) {
         renderSummaryData(type, cachedData);
         return;
     }
+
+    const selectEl = document.getElementById("summary-document-select");
+    const docLabel = docId === 'all'
+        ? 'all uploaded documents'
+        : (selectEl?.selectedOptions?.[0]?.textContent || 'selected document');
 
     box.innerHTML = `
         <div class="text-center py-16 text-slate-400">
@@ -1774,18 +1838,24 @@ async function requestSummary(type = 'medium', forceRegenerate = false) {
                 <i class="fa-solid fa-book-open"></i>
             </div>
             <h4 class="text-base font-bold text-white">Generating ${type.toUpperCase()} Summary...</h4>
-            <p class="text-xs text-slate-400 mt-1">Grounding key facts and formulating structured revision points.</p>
+            <p class="text-xs text-slate-400 mt-1">Grounding key facts from ${escapeHtml(docLabel)} and formulating revision points.</p>
         </div>
     `;
 
     try {
-        const res = await axios.post(`/api/study/summary/${subjectId}`, { type });
+        const payload = { type };
+        if (docId && docId !== 'all') {
+            payload.documentId = docId;
+        }
+        const res = await axios.post(`/api/study/summary/${subjectId}`, payload);
         const data = res.data;
 
-        // Persist in subject cache
-        studioCache.set('summary', type, {
+        // Persist in subject cache keyed by (documentId, mode)
+        studioCache.set('summary', cacheKey, {
             summary: data.summary,
             sources: data.sources || [],
+            documentId: data.documentId || docId,
+            documentName: data.documentName || docLabel,
             generatedAt: new Date().toISOString()
         });
 

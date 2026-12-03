@@ -3,13 +3,23 @@ const bcrypt = require('bcryptjs');
 
 const userSchema = new mongoose.Schema({
   email: { type: String, required: true, unique: true },
-  password: { type: String, required: true },
+  password: {
+    type: String,
+    required: function() {
+      return !this.googleId && !this.githubId;
+    }
+  },
+  username: { type: String },
   name: { 
     type: String, 
     default: function() { 
       return this.username || this.get?.('username') || (this.email ? this.email.split('@')[0] : 'User'); 
     } 
   },
+  googleId: { type: String, unique: true, sparse: true },
+  githubId: { type: String, unique: true, sparse: true },
+  avatarUrl: { type: String, default: '' },
+  authProviders: { type: [String], default: ['local'] },
   customApiKey: { type: String, default: '' },
   customGroqApiKey: { type: String, default: '' },
   xp: { type: Number, default: 0 },
@@ -24,7 +34,7 @@ const userSchema = new mongoose.Schema({
     unlockedAt: { type: Date, default: Date.now }
   }],
   createdAt: { type: Date, default: Date.now }
-}, { strict: false });
+}, { strict: false, timestamps: true });
 
 userSchema.pre('validate', function(next) {
   if (!this.name) {
@@ -34,7 +44,7 @@ userSchema.pre('validate', function(next) {
 });
 
 userSchema.pre('save', async function(next) {
-  if (!this.isModified('password')) return next();
+  if (!this.isModified('password') || !this.password) return next();
   this.password = await bcrypt.hash(this.password, 10);
   next();
 });

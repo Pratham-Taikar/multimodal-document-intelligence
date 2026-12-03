@@ -206,7 +206,7 @@ PRESENTATION RULES:
       analysis = await generateText(prompt, {
         apiKey: userApiKey,
         groqApiKey: userGroqApiKey,
-        models: { gemini: process.env.GEMINI_MODEL || 'gemini-2.5-flash' }
+        models: { gemini: process.env.GEMINI_MODEL }
       });
     } catch (genErr) {
       console.warn('AI generation failed in researchPaperService, producing feature-specific fallback:', genErr.message);

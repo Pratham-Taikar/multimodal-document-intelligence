@@ -1,15 +1,84 @@
 const DocumentChunk = require('../models/DocumentChunk');
+const Subject = require('../models/Subject');
 const User = require('../models/User');
 const { generateText } = require('./aiService');
 
+function chunkMatchesDocument(chunk, targetDocId, matchedNote) {
+  if (!chunk) return false;
+  const normalizedTarget = String(targetDocId || '').trim();
+  if (!normalizedTarget) return true;
+
+  if (chunk.documentId && String(chunk.documentId) === normalizedTarget) {
+    return true;
+  }
+  if (matchedNote) {
+    if (matchedNote._id && chunk.documentId && String(chunk.documentId) === String(matchedNote._id)) {
+      return true;
+    }
+    if (
+      (matchedNote.originalName && chunk.originalName === matchedNote.originalName) ||
+      (matchedNote.filename && chunk.filename === matchedNote.filename) ||
+      (matchedNote.originalName && chunk.filename === matchedNote.originalName)
+    ) {
+      return true;
+    }
+  }
+  return chunk.originalName === normalizedTarget || chunk.filename === normalizedTarget;
+}
+
 /**
- * Generate grounded summary for a subject (short, medium, or detailed)
+ * Generate grounded summary for a subject (short, medium, or detailed),
+ * optionally scoped to a single documentId.
  */
-async function generateSummary(subjectId, userId, summaryType = 'medium') {
+async function generateSummary(subjectId, userId, summaryType = 'medium', options = {}) {
   try {
-    const allChunks = await DocumentChunk.find({ subjectId, userId }).lean();
+    const rawDocId = typeof options === 'string' ? options : options?.documentId;
+    const targetDocId = rawDocId && String(rawDocId).trim().toLowerCase() !== 'all'
+      ? String(rawDocId).trim()
+      : '';
+
+    let matchedNote = typeof options === 'object' && options ? options.note : null;
+    if (targetDocId && !matchedNote && typeof Subject.findOne === 'function') {
+      const subject = await Subject.findOne({ _id: subjectId, userId }).lean().catch(() => null);
+      if (subject && Array.isArray(subject.notes)) {
+        matchedNote = subject.notes.find(
+          (n) =>
+            (n._id && String(n._id) === targetDocId) ||
+            n.filename === targetDocId ||
+            n.originalName === targetDocId
+        ) || null;
+      }
+    }
+
+    const chunkQuery = { subjectId, userId };
+    if (targetDocId) {
+      const orClauses = [
+        { documentId: targetDocId },
+        { originalName: targetDocId },
+        { filename: targetDocId }
+      ];
+      if (matchedNote) {
+        if (matchedNote._id) orClauses.push({ documentId: String(matchedNote._id) });
+        if (matchedNote.originalName) {
+          orClauses.push({ originalName: matchedNote.originalName });
+          orClauses.push({ filename: matchedNote.originalName });
+        }
+        if (matchedNote.filename) orClauses.push({ filename: matchedNote.filename });
+      }
+      chunkQuery.$or = orClauses;
+    }
+
+    const fetchedChunks = await DocumentChunk.find(chunkQuery).lean();
+    const allChunks = targetDocId
+      ? (fetchedChunks || []).filter((c) => chunkMatchesDocument(c, targetDocId, matchedNote))
+      : (fetchedChunks || []);
+
     if (!allChunks || allChunks.length === 0) {
-      return { error: 'No documents uploaded for this subject yet.' };
+      return {
+        error: targetDocId
+          ? 'No indexed content found for the selected document.'
+          : 'No documents uploaded for this subject yet.'
+      };
     }
 
     const user = await User.findById(userId).lean().catch(() => null);
@@ -59,15 +128,17 @@ FORMAT RULES:
       apiKey: userApiKey,
       groqApiKey: userGroqApiKey,
       models: {
-        gemini: process.env.GEMINI_SUMMARY_MODEL || 'gemini-2.5-flash',
-        groq: 'llama-3.3-70b-versatile'
+        gemini: process.env.GEMINI_SUMMARY_MODEL || process.env.GEMINI_MODEL,
+        groq: process.env.GROQ_MODEL
       }
     });
 
-    const sources = [...new Set(chunks.map(c => c.originalName))];
+    const sources = [...new Set(chunks.map(c => c.originalName || c.filename).filter(Boolean))];
 
     return {
       type: summaryType,
+      documentId: targetDocId || 'all',
+      documentName: targetDocId ? (matchedNote?.originalName || sources[0] || targetDocId) : 'All Uploaded Documents',
       summary,
       sources,
       generatedAt: new Date()

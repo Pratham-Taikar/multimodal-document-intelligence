@@ -3,16 +3,19 @@ const express = require('express');
 const session = require('express-session');
 const MongoStore = require('connect-mongo');
 const cookieParser = require('cookie-parser');
+const passport = require('passport');
 const path = require('path');
 const serverless = require("serverless-http");
 
 const connectDB = require('./config/db');
+const { configurePassport } = require('./config/passport');
 
 // Models
 const User = require('./models/User');
 const Subject = require('./models/Subject');
 
 // Routes
+const authRoutes = require('./routes/authRoutes');
 const documentRoutes = require('./routes/documentRoutes');
 const questionRoutes = require('./routes/questionRoutes')
 const subjectRoutes = require('./routes/subjectRoutes');
@@ -43,6 +46,9 @@ app.use(session({
   cookie: { maxAge: 604800000, httpOnly: true }
 }));
 
+configurePassport(passport);
+app.use(passport.initialize());
+
 app.use((req, res, next) => {
   res.locals.isLoggedIn = req.session && req.session.userId ? true : false;
   next();
@@ -50,10 +56,7 @@ app.use((req, res, next) => {
 
 // Page routes - ejs
 app.get('/', (req, res) => res.render('hero'));
-
-app.get('/register', isGuest, (req, res) => res.render('auth'));
-
-app.get('/login', isGuest, (req, res) => res.render('auth'));
+app.use('/', authRoutes);
 
 const { getUserStats } = require('./services/gamificationService');
 
@@ -104,91 +107,6 @@ app.get('/chat/:subjectId', isAuthenticated, async (req, res) => {
   } catch (error) {
     res.status(500).send('Error loading chat');
   }
-});
-
-// Auth
-app.post('/register', async (req, res) => {
-  try {
-    const { username, password } = req.body;
-    const cleanUsername = String(username || '').trim();
-    if (!cleanUsername || !password) {
-      return res.status(400).json({ message: 'Username and password are required' });
-    }
-
-    const exists = await User.findOne({
-      $or: [
-        { email: cleanUsername },
-        { email: cleanUsername.toLowerCase() },
-        { name: cleanUsername }
-      ]
-    });
-
-    if (exists) {
-      if (!exists.password) {
-        exists.password = password;
-        if (!exists.name) exists.name = cleanUsername;
-        await exists.save();
-        req.session.userId = exists._id;
-        return res.json({ message: 'Registration successful' });
-      }
-      return res.status(400).json({ message: 'User already exists' });
-    }
-
-    const user = await User.create({ name: cleanUsername, email: cleanUsername, password });
-    req.session.userId = user._id;
-    res.json({ message: 'Registration successful' });
-  } catch (error) {
-    console.error('Register error:', error);
-    res.status(500).json({ message: error.message || 'Registration failed' });
-  }
-});
-
-app.post('/login', async (req, res) => {
-  try {
-    const { username, password } = req.body;
-    const cleanUsername = String(username || '').trim();
-    if (!cleanUsername || !password) {
-      return res.status(400).json({ message: 'Username and password are required' });
-    }
-
-    const user = await User.findOne({
-      $or: [
-        { email: cleanUsername },
-        { email: cleanUsername.toLowerCase() },
-        { name: cleanUsername }
-      ]
-    });
-
-    if (!user) {
-      return res.status(401).json({ message: 'Invalid credentials' });
-    }
-
-    // If an existing OAuth/migrated account has no password set, initialize it
-    if (!user.password) {
-      if (!user.name) {
-        user.name = user.username || user.get?.('username') || (user.email ? user.email.split('@')[0] : cleanUsername);
-      }
-      user.password = password;
-      await user.save();
-      req.session.userId = user._id;
-      return res.json({ message: 'Login successful' });
-    }
-
-    if (!(await user.comparePassword(password))) {
-      return res.status(401).json({ message: 'Invalid credentials' });
-    }
-
-    req.session.userId = user._id;
-    res.json({ message: 'Login successful' });
-  } catch (error) {
-    console.error('Login error:', error);
-    res.status(500).json({ message: error.message || 'Login failed' });
-  }
-});
-
-app.post('/logout', (req, res) => {
-  req.session.destroy();
-  res.redirect('/');
 });
 
 // Document operations

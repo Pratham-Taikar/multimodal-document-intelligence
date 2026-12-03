@@ -228,7 +228,7 @@ test("11. MiniMax provider works with authorization header", async () => {
   assert.equal(request.options.body.model, "MiniMax-Text-01");
 });
 
-test("12. Gemini provider works with API key query parameter", async () => {
+test("12. Gemini provider sends x-goog-api-key header (never in URL) and upgrades retired 1.5 model", async () => {
   process.env.AI_PROVIDER_ORDER = "gemini";
   process.env.GEMINI_API_KEY = "test-gemini-key";
   process.env.GEMINI_MODEL = "gemini-1.5-flash";
@@ -248,11 +248,13 @@ test("12. Gemini provider works with API key query parameter", async () => {
 
   const text = await generateText("hello gemini");
   assert.equal(text, "gemini fast response");
-  assert.equal(request.url.includes("generativelanguage.googleapis.com"), true);
-  assert.equal(request.url.includes("key=test-gemini-key"), true);
+  assert.equal(request.url, "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent");
+  assert.equal(request.url.includes("key="), false);
+  assert.equal(request.options.headers["x-goog-api-key"], "test-gemini-key");
+  assert.equal(JSON.stringify(logs).includes("test-gemini-key"), false);
 });
 
-test("13. Groq provider works with Bearer auth and fast model", async () => {
+test("13. Groq provider works with Bearer auth and active gpt-oss model", async () => {
   process.env.AI_PROVIDER_ORDER = "groq";
   process.env.GROQ_API_KEY = "gsk-test-key";
   process.env.GROQ_MODEL = "llama-3.1-8b-instant";
@@ -260,7 +262,7 @@ test("13. Groq provider works with Bearer auth and fast model", async () => {
   global.fetch = async (url, options) => {
     request = { url, options: { ...options, body: JSON.parse(options.body) } };
     return response({
-      model: "llama-3.1-8b-instant",
+      model: "openai/gpt-oss-120b",
       choices: [{ message: { content: "groq ultra fast response" } }],
     });
   };
@@ -269,17 +271,16 @@ test("13. Groq provider works with Bearer auth and fast model", async () => {
   assert.equal(text, "groq ultra fast response");
   assert.equal(request.url, "https://api.groq.com/openai/v1/chat/completions");
   assert.equal(request.options.headers.Authorization, "Bearer gsk-test-key");
-  assert.equal(request.options.body.model, "llama-3.1-8b-instant");
+  assert.equal(request.options.body.model, "openai/gpt-oss-120b");
 });
 
-test("14. Gemini multi-key rotation rotates from exhausted key1 (429) to key2", async () => {
+test("14. Gemini multi-key rotation rotates from exhausted key1 (429) to key2 via header", async () => {
   process.env.AI_PROVIDER_ORDER = "gemini";
   process.env.GEMINI_API_KEYS = "key-exhausted,key-active";
   const attemptedKeys = [];
 
-  global.fetch = async (url) => {
-    const keyMatch = url.match(/key=([^&]+)/);
-    const key = keyMatch ? keyMatch[1] : "";
+  global.fetch = async (url, options) => {
+    const key = options?.headers?.["x-goog-api-key"] || "";
     attemptedKeys.push(key);
 
     if (key === "key-exhausted") {
@@ -345,6 +346,103 @@ test("16. Automatic cascade from Gemini and Groq to Ollama", async () => {
   const text = await generateText("ollama fallback test");
   assert.equal(text, "ollama local rescue");
   assert.equal(calledOllama, true);
+});
+
+test("17. Gemini 3.x model failover advances immediately on 429/503 without retrying same model 3 times", async () => {
+  process.env.AI_PROVIDER_ORDER = "gemini";
+  process.env.GEMINI_API_KEY = "AIzaSyTestSecretKey123456";
+  process.env.AI_MAX_RETRIES = "2";
+  delete process.env.GEMINI_MODEL;
+
+  const attemptedModels = [];
+  global.fetch = async (url, options) => {
+    assert.equal(url.includes("key="), false);
+    assert.equal(options.headers["x-goog-api-key"], "AIzaSyTestSecretKey123456");
+    const match = url.match(/models\/([^:]+):generateContent/);
+    const model = match ? match[1] : "";
+    attemptedModels.push(model);
+
+    if (model === "gemini-3.8-flash") {
+      return response({ error: { message: "Resource exhausted" } }, 429);
+    }
+    if (model === "gemini-3.5-flash-lite") {
+      return response({ error: { message: "Service unavailable" } }, 503);
+    }
+    return response({
+      candidates: [{ content: { parts: [{ text: "served by 3.1-flash-lite" }] } }]
+    });
+  };
+
+  const text = await generateText("test 3.x failover");
+  assert.equal(text, "served by 3.1-flash-lite");
+  assert.deepEqual(attemptedModels, [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite"
+  ]);
+  assert.equal(JSON.stringify(logs).includes("AIzaSyTestSecretKey123456"), false);
+});
+
+test("18. Valid GEMINI_MODEL override is honored first before Gemini 3.x cascade", async () => {
+  process.env.AI_PROVIDER_ORDER = "gemini";
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.GEMINI_MODEL = "gemini-3-flash-preview";
+
+  const attemptedModels = [];
+  global.fetch = async (url) => {
+    const match = url.match(/models\/([^:]+):generateContent/);
+    attemptedModels.push(match[1]);
+    if (match[1] === "gemini-3-flash-preview") {
+      return response({ error: { message: "Not found" } }, 404);
+    }
+    return response({
+      candidates: [{ content: { parts: [{ text: "fallback ok" }] } }]
+    });
+  };
+
+  const text = await generateText("override test");
+  assert.equal(text, "fallback ok");
+  assert.deepEqual(attemptedModels, ["gemini-3-flash-preview", "gemini-3.8-flash"]);
+});
+
+test("19. Groq free-tier model failover (openai/gpt-oss-120b -> openai/gpt-oss-20b) & JSON-mode 400 retry", async () => {
+  process.env.AI_PROVIDER_ORDER = "groq";
+  process.env.GROQ_API_KEY = "gsk_secret_test_value_12345";
+  delete process.env.GROQ_MODEL;
+
+  const calls = [];
+  global.fetch = async (url, options) => {
+    const body = JSON.parse(options.body);
+    calls.push({ model: body.model, response_format: body.response_format });
+
+    if (body.model === "openai/gpt-oss-120b" && body.response_format) {
+      return response(
+        { error: { message: "json_object unsupported on this model", code: "invalid_request_error" } },
+        400
+      );
+    }
+    if (body.model === "openai/gpt-oss-120b") {
+      return response(
+        { error: { message: "model overloaded", code: "model_unavailable" } },
+        400
+      );
+    }
+    return response({
+      model: body.model,
+      choices: [{ message: { content: '{"ok": true}' } }]
+    });
+  };
+
+  const text = await generateText("Return valid JSON object", { jsonMode: true });
+  assert.equal(text, '{"ok": true}');
+  assert.deepEqual(calls, [
+    { model: "openai/gpt-oss-120b", response_format: { type: "json_object" } },
+    { model: "openai/gpt-oss-120b", response_format: undefined },
+    { model: "openai/gpt-oss-20b", response_format: { type: "json_object" } }
+  ]);
+  const logged = JSON.stringify(logs);
+  assert.equal(logged.includes("json_object unsupported on this model"), true);
+  assert.equal(logged.includes("gsk_secret_test_value_12345"), false);
 });
 
 

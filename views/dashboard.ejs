@@ -28,7 +28,7 @@
                             class="bg-slate-900/80 border border-slate-800 rounded-xl px-4 py-2.5 shadow-sm text-center">
                             <div class="text-[11px] uppercase tracking-wider text-slate-500 font-bold">Subjects</div>
                             <div class="text-lg font-bold text-white font-mono">
-                                <%= subjects.length %><span class="text-slate-500 text-xs">/3</span>
+                                <%= subjects.length %>
                             </div>
                         </div>
                         <div
@@ -274,8 +274,8 @@
                                 materials.</p>
                         </div>
                         <span
-                            class="text-xs font-mono text-slate-400 bg-slate-800/80 border border-slate-700 px-3 py-1 rounded-full self-start sm:self-auto font-semibold">
-                            Capacity: <%= subjects.length %>/3
+                            class="text-xs font-mono text-indigo-300 bg-indigo-500/10 border border-indigo-500/30 px-3 py-1 rounded-full self-start sm:self-auto font-semibold">
+                            Unlimited Subjects
                         </span>
                     </div>
 
@@ -283,11 +283,10 @@
                         <input type="text" id="subjectName" name="name"
                             placeholder="Enter subject name (e.g. Distributed Operating Systems, Advanced Calculus)"
                             class="flex-1 bg-[#0b0f19] border border-slate-800 rounded-xl px-4 py-2.5 text-xs sm:text-sm text-slate-200 placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 focus:border-indigo-500 transition-all"
-                            required <%=subjects.length>= 3 ? 'disabled' : '' %>
+                            required
                         >
                         <button type="submit"
-                            class="bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 text-white px-6 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition-all shadow-md shadow-indigo-500/20 flex items-center justify-center gap-2 <%= subjects.length >= 3 ? 'opacity-50 cursor-not-allowed' : '' %>"
-                            <%=subjects.length>= 3 ? 'disabled' : '' %>
+                            class="bg-gradient-to-r from-indigo-500 to-violet-600 hover:from-indigo-600 hover:to-violet-700 text-white px-6 py-2.5 rounded-xl font-semibold text-xs sm:text-sm transition-all shadow-md shadow-indigo-500/20 flex items-center justify-center gap-2"
                             >
                             <i class="fa-solid fa-plus text-xs"></i>
                             <span>Create Subject</span>

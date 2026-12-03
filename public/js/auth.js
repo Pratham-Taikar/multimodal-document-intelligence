@@ -42,6 +42,18 @@ if (window.location.pathname.includes("register")) {
     switchToSignIn();
 }
 
+// Surface OAuth or redirect notices from query params
+try {
+    const params = new URLSearchParams(window.location.search);
+    const oauthError = params.get("error");
+    const oauthMsg = params.get("message");
+    if (oauthError && typeof showToast === "function") {
+        showToast(oauthError, "error");
+    } else if (oauthMsg && typeof showToast === "function") {
+        showToast(oauthMsg, "info");
+    }
+} catch (_) {}
+
 /* ---------------- Submit Logic ---------------- */
 
 form.addEventListener("submit", async function (e) {
